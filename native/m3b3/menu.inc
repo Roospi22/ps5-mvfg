@@ -819,6 +819,7 @@ static void menu_read_switches(void)
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
+    g_ival[IT_LIGHTGFX] = flag_on("patch-lightgfx-off") ? LGFX_OFF : flag_on("patch-lightgfx") ? LGFX_ON : LGFX_AUTO;
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
      * reset); otherwise the game's own 1440p */
     g_ival[IT_UPSCALER] = flag_on("upscaler-taa") ? UPS_TAA : UPS_OFF; /* OFF unless picked */
@@ -881,6 +882,8 @@ static void menu_write_switches(void)
     flag_set("patch-fpscounter", (g_ival[IT_OVERLAY] & OVL_GAME) != 0);
     flag_set("patch-noblur", g_ival[IT_BLUR] == BLUR_OFF);
     flag_set("patch-skipintro", g_ival[IT_SKIPINTRO] == 1);
+    flag_set("patch-lightgfx", g_ival[IT_LIGHTGFX] == LGFX_ON); /* AUTO: neither (the payload decides by the model) */
+    flag_set("patch-lightgfx-off", g_ival[IT_LIGHTGFX] == LGFX_OFF);
     if (g_ival[IT_UPSCALER] != UPS_PSSR) /* live: upscale_live.inc puts its hook in / out */
         flag_set("upscaler-taa", g_ival[IT_UPSCALER] == UPS_TAA);
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset (the render as its row was read) */
@@ -1717,9 +1720,9 @@ static void menu_poll(void)
     const int pr = g_ival[IT_PRESET];
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "menu: switches written (preset %s | mode %d generator %d sharpness %d color %d | hud %d uimask %d scenes %d "
-         "guard %d flow %d lsfghdr %d | overlay %d noblur %d skipintro %d | your XML patches on %d of %d)\n",
+         "guard %d flow %d lsfghdr %d | overlay %d noblur %d skipintro %d lightgfx %d | your XML patches on %d of %d)\n",
          pr >= 0 && pr < g_mp_n ? g_mp[pr].name : "CUSTOM / STOCK", g_ival[IT_MODE], g_ival[IT_GEN], g_ival[IT_RCAS],
          g_ival[IT_COLOR], g_ival[IT_HUD], g_ival[IT_UIMASK], g_ival[IT_SCENE], g_ival[IT_GUARD], g_ival[IT_FLOW],
          g_ival[IT_LSFGHDR],
-         g_ival[IT_OVERLAY], g_ival[IT_BLUR], g_ival[IT_SKIPINTRO], mx_count_on(), g_mx_n);
+         g_ival[IT_OVERLAY], g_ival[IT_BLUR], g_ival[IT_SKIPINTRO], g_ival[IT_LIGHTGFX], mx_count_on(), g_mx_n);
 }
