@@ -48,3 +48,6 @@ jobs:
 
       - name: Output-set forfeit host test
         run: bash native/m3b3/tests/run_present_guard_test.sh
+
+      - name: Pad -> screen latency probe host test
+        run: bash native/m3b3/tests/run_latency_probe_test.sh

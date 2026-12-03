@@ -1115,7 +1115,11 @@ static int32_t menu_pad_hook(int32_t handle, void *data)
     const uint32_t b = menu_pad_merge(handle, own & 0x7fffffffu, now);
     menu_input(b, now);
     const bool mask = g_menu_open || g_mpad_hold || (b & MENU_COMBO) == MENU_COMBO;
+    /* pad -> screen latency (loop_label_inline.inc): the frame's first read is stamped; with /data/ps5-fg-prepace it
+     * may wait there (bounded: one period) - after the lock, so the menu thread is never held by it */
+    const bool first_menu_open = g_menu_open;
     __atomic_store_n(&g_mpad_lock, 0, __ATOMIC_RELEASE);
+    lat_pad_read(now, first_menu_open);
     if (mask)
     {
         *(uint32_t *)d = own & 0x80000000u; /* no buttons (the top bit is not a button) */

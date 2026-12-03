@@ -67,10 +67,12 @@ event trace to `ps5-fg-events.txt`.
 | **Timing:** chain time and the first flip after the marker. | - | `chain_ms avg / max`, `first_flip_ms avg / max` |
 | **MOTION in HDR:** copy mode lasts until the display-format vote has landed (PR #108's finding). | - | `live: mvfg display format settled: ...` |
 | **Lighter shadows and volumetrics** (a game patch, below): GPU time back for frame generation. On by itself on a base PS5. | `/data/ps5-fg-patch-lightgfx-off` (menu: Game patches > Lighter shadows OFF) | `game patches: base PS5: "Lighter shadows ..." on by default`, `(3 sites): applied` |
+| **Pad -> screen latency, measured** (VibePorter's idea on PR #170): from the game's first controller read of a frame to that frame's real image on screen (VideoOut's own flip time), with the thread that read it. Read-only. | - | `latency: pad_to_screen n N avg_ms A p50_ms B p95_ms C max_ms D` and `first_read flip_thread N other N` |
+| **Run-ahead cap** (experimental, **off by default**; VibePorter's idea): the first controller read of frame F waits until frame F-2 is rendered, so at most one frame is in flight on the GPU when the game samples the controller. Only when that read is on the game's flip thread, at most one period, not with the menu open. Compare `p95_ms` with it on and off. | `/data/ps5-fg-prepace` turns it **on** (live) | `prepace ON waits N wait_ms_avg A timeouts N skipped_thread N` |
 | **Closing the game:** the injectors treat an exiting or zombie game as gone and never touch its memory again; the auto-launcher arms the next session only after 10 s in a row without the game. | - | `the game (pid N) is closing (...)`, `cycle N: no game for 10 s in a row` |
 
 Host tests for the new pieces (no console needed): `native/m3b3/tests/run_pacing_test.sh`, `run_me_barrier_test.sh`,
-`run_ev_ring_test.sh`, `run_present_guard_test.sh`.
+`run_ev_ring_test.sh`, `run_present_guard_test.sh`, `run_latency_probe_test.sh`.
 
 ## What is tied to the game
 
