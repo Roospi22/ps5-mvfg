@@ -26,6 +26,7 @@
 #include "pacing_math.h" /* the pacing arithmetic, shared with the host test (tests/pacing_test.c) */
 #include "me_barrier.h"  /* our blocks' barriers on the ME (tests/me_barrier_test.c) */
 #include "ev_ring.h"     /* the event trace's lines, written by the housekeeping thread (tests/ev_ring_test.c) */
+#include "present_guard.h" /* no torn generated frame flipped (tests/present_guard_test.c) */
 
 #define FLIP_RING 16
 struct label_slot
@@ -95,6 +96,14 @@ static uint64_t g_flip_retries = 0;
  * 13.42 HDR: guard_waits 54 % of frames -> 0). The hook then waits until it holds <= 1. /data/ps5-fg-nodrain: off */
 static volatile bool g_drain_off = false;
 static uint64_t g_drain_runs = 0; /* hooks whose back-pressure limit was lowered to 1 */
+/* the output-set forfeit (present_guard.h): jobs <= g_forfeit lost their generated frames - the worker's 30 ms wait for
+ * the present thread ran out and their output set went to the chain two frames later. /data/ps5-fg-noforfeit (live):
+ * the old way (the flag raised after 30 ms, the copy may race the chain) */
+static uint64_t g_forfeit = 0;
+static volatile bool g_forfeit_on = true;
+static uint64_t g_out_timeouts = 0;   /* step 3's 30 ms wait for the present thread ran out */
+static uint64_t g_ring_timeouts = 0;  /* step 2's 500 ms wait (the ring image) ran out */
+static uint64_t g_forfeit_skips = 0;  /* generated images not copied: forfeited before their copy */
 /* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
 static volatile bool g_me_wait_on = true;
 static int64_t g_pending_max = 0;
@@ -468,11 +477,14 @@ __attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, con
 #include "antilag.inc" /* Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag) */
 #include "menu.inc" /* the in-game menu: pad hook, the /data switches, blended into every shown frame while open */
 
-/* our buffer b, filled from src, flipped; true when VideoOut took it */
-static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int32_t mode, int64_t arg, int tries,
-                 int32_t *rc_out)
+/* our buffer b, filled from src (2026-12-03: apart from the flip, so a generated image can be checked between them) */
+static void show_copy(uint32_t b, const void *src, bool gpu_src)
 {
     menu_frame_copy((void *)(uintptr_t)g_our_bufs[b], src, (size_t)g_buf_bytes, gpu_src); /* frame_copy (+ the menu) */
+}
+/* our buffer b flipped; true when VideoOut took it */
+static bool show_flip(int32_t handle, uint32_t b, int32_t mode, int64_t arg, int tries, int32_t *rc_out)
+{
     const int32_t rc = flip_retry(handle, (int32_t)(g_our_start + b), mode, arg, tries);
     if (rc_out)
         *rc_out = rc;
@@ -481,6 +493,13 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     g_buf_last[b] = (int64_t)g_vo_flips;
     g_vo_flips++;
     return true;
+}
+/* our buffer b, filled from src, flipped; true when VideoOut took it */
+static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int32_t mode, int64_t arg, int tries,
+                 int32_t *rc_out)
+{
+    show_copy(b, src, gpu_src);
+    return show_flip(handle, b, mode, arg, tries, rc_out);
 }
 
 /* ---- before arming: how fast is the display? (the game's handle, from m2inj's struct) ---- */
@@ -961,6 +980,16 @@ static void poll_live_switches(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: %s\n",
                  ring ? "command buffer ring ON (each block keeps its own tables)"
                       : "ONE command buffer (the old way: a block runs with the next block's tables)");
+        }
+    }
+    {
+        const bool on = !sw_on("/data/ps5-fg-noforfeit");
+        if (on != g_forfeit_on)
+        {
+            g_forfeit_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: output-set forfeit %s\n",
+                 on ? "on (a job whose output wait ran out loses its generated frames)"
+                    : "OFF (/data/ps5-fg-noforfeit: the old 30 ms wait, the copy may race the next chain)");
         }
     }
     {
@@ -1455,10 +1484,26 @@ static void present_now(const present_job &j)
         void *out = g_backend->OutputMapped(g, j.target);
         if (!out)
             break;
+        /* the worker gave this job's output set to the chain two frames later (present_guard.h): not copied */
+        if (pg_forfeited(&g_forfeit, j.seq))
+        {
+            g_forfeit_skips++;
+            break;
+        }
         const uint32_t b = take_buffer(h);
+        show_copy(b, out, true);
+        /* forfeited while copying: the copy may hold rows of the next chain's frame - never flipped (b is neither
+         * shown nor queued: take_buffer, so it is simply written again later) */
+        if (pg_torn(&g_forfeit, j.seq))
+        {
+            g_torn_skips++;
+            EV("%llu ms: job %llu: generated image %u dropped - its output set went to the next chain during the copy\n",
+               (unsigned long long)ev_ms(), (unsigned long long)j.seq, g);
+            break;
+        }
         /* a generated frame is worth 2 vblanks of retrying, no more; the output is GPU-written */
         g_submitted++;
-        if (show(h, b, out, true, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
+        if (show_flip(h, b, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
         {
             g_submit_ok++;
             shown++;
@@ -1968,7 +2013,10 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     {
         waited = true;
         if (TSC_NS(w0, tsc()) > (capturing ? 4000000000ull : 500000000ull))
+        {
+            g_ring_timeouts++;
             break; /* something is stuck: carry on (counted) */
+        }
         usleep(100);
     }
     const uint64_t w1 = tsc();
@@ -1991,9 +2039,28 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
      *    write over a frame being shown */
     {
         const uint64_t o0 = tsc();
-        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 &&
-               TSC_NS(o0, tsc()) < (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
+        bool out_late = false;
+        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 2)) < 0)
+        {
+            if (TSC_NS(o0, tsc()) >= (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
+            {
+                out_late = true;
+                break;
+            }
             usleep(100);
+        }
+        if (out_late)
+        {
+            /* 2026-12-03: job seq-2 loses its generated frames before the GPU may start this chain - published
+             * BEFORE the flag (present_guard.h), so the present thread never flips a torn one */
+            g_out_timeouts++;
+            if (g_forfeit_on)
+                pg_forfeit(&g_forfeit, seq - 2);
+            EV("%llu ms: worker frame %llu: present %llu not done after %llu ms - its generated frames %s\n",
+               (unsigned long long)ev_ms(), (unsigned long long)seq, (unsigned long long)(seq - 2),
+               (unsigned long long)(TSC_NS(o0, tsc()) / 1000000ull),
+               g_forfeit_on ? "forfeited (not flipped)" : "may race the chain (/data/ps5-fg-noforfeit)");
+        }
     }
 #if G6_MVFG
     lsfg_hdr_check(g_flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
