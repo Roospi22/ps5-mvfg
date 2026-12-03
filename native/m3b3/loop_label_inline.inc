@@ -107,6 +107,42 @@ static uint64_t g_forfeit_skips = 0;  /* generated images not copied: forfeited 
 /* a block the hook of k+1 passed by (it was ready too late): its real frame k is shown when frame k+1 is rendered -
  * where it would have been - not at once (~60 ms hold then a jump). /data/ps5-fg-missnow (live): at once, as before */
 static volatile bool g_miss_slot_on = true;
+static uint64_t g_real_flip_fails = 0; /* real flips VideoOut refused (each a pause; 3 in 10 s an error stop) */
+/* which frame each ring image last took (P7, 2026-12-03): after the backend's Reset() (m_count = 0: a live switch, every
+ * arm, LSFG's HDR views) frame seq's ring image is not frame seq-3's any more - it may be one chain seq-1 still reads or
+ * present seq-1 still shows. Step 2 waits on the frame the image really held when that is later than seq-3 (identical
+ * to before otherwise). /data/ps5-fg-noringtrack (live): always seq-3, as before. */
+struct ring_user
+{
+    const void *img;
+    uint64_t seq;
+};
+static ring_user g_ring_users[4] = {};
+static volatile bool g_ring_track_on = true;
+static uint64_t g_ring_reuse_waits = 0; /* step 2 waited on a later frame than seq-3 */
+static uint64_t ring_user_of(const void *img)
+{
+    for (int i = 0; i < 4; i++)
+        if (g_ring_users[i].img == img)
+            return g_ring_users[i].seq;
+    return 0;
+}
+static void ring_user_set(const void *img, uint64_t seq)
+{
+    int at = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        if (g_ring_users[i].img == img)
+        {
+            at = i;
+            break;
+        }
+        if (g_ring_users[i].seq < g_ring_users[at].seq)
+            at = i; /* else the oldest entry */
+    }
+    g_ring_users[at].img = img;
+    g_ring_users[at].seq = seq;
+}
 static uint64_t g_miss_slot_waits = 0, g_miss_slot_ns = 0, g_miss_slot_timeouts = 0;
 /* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
 static volatile bool g_me_wait_on = true;
@@ -987,6 +1023,15 @@ static void poll_live_switches(void)
         }
     }
     {
+        const bool on = !sw_on("/data/ps5-fg-noringtrack");
+        if (on != g_ring_track_on)
+        {
+            g_ring_track_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: ring image reuse after a reset %s\n",
+                 on ? "waited on the frame it held" : "assumed seq-3 (/data/ps5-fg-noringtrack)");
+        }
+    }
+    {
         const bool on = !sw_on("/data/ps5-fg-missnow");
         if (on != g_miss_slot_on)
         {
@@ -1044,14 +1089,18 @@ static void poll_live_switches(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: generated frames %s\n", hide ? "HIDDEN (chains still inline)" : "shown");
         }
     }
+    /* 2026-12-03: the gate is off in this loop whatever the switch says - g_chain_gate only advances in
+     * submit_gate_wait, which this loop never calls (its chains go inline), so with the switch every hook at 2
+     * generated waited 12 ms for nothing, 8 times every 2 s */
     const bool gate = sw_on("/data/ps5-fg-gate");
     if (gate != g_gate_wanted)
     {
         g_gate_wanted = gate;
-        g_gate_on = gate;
+        g_gate_on = false;
         g_gate_run = 0;
         g_gate_off_until = 0;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: gate %s\n", gate ? "on" : "off");
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: gate %s\n",
+             gate ? "switch set but IGNORED (nothing opens it in the inline loop: each hook would wait 12 ms)" : "off");
     }
 #if G6_MVVIEW
     mvview_poll();
@@ -1343,6 +1392,10 @@ static volatile uint32_t *g_chain_marker = nullptr; /* GPU-written: the last cha
 static uint64_t g_inline_calls = 0, g_inline_misses = 0, g_inline_bad = 0, g_build_fails = 0, g_inline_words = 0;
 static uint64_t g_marker_timeouts = 0, g_marker_wait_ns = 0;
 static int64_t g_nop_delta = 0; /* what sceAgcCbNop moved the write pointer by, the first time */
+/* sceAgcCbNop gave no space (NULL): a miss for that block; only 8 in a row turn inlining off (one used to, for the
+ * session: every frame real-only from then on) */
+static uint64_t g_nop_nulls = 0;
+static uint32_t g_nop_null_run = 0;
 
 static void raise_copy_flag(uint64_t seq)
 {
@@ -1383,10 +1436,25 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
         }
     }
     uint32_t *const p = sceAgcCbNop(cb, s.words);
-    const int64_t delta = p ? (int64_t)(c->up - p) : -1;
+    if (!p)
+    {
+        g_nop_nulls++;
+        g_inline_misses++;
+        __atomic_store_n(&s.state, SLOT_MISSED, __ATOMIC_RELEASE);
+        if (++g_nop_null_run >= 8)
+        {
+            g_inline_on = false;
+            g_inline_bad++;
+        }
+        EV("%llu ms: block %llu: sceAgcCbNop gave no space (%u in a row%s)\n", (unsigned long long)ev_ms(),
+           (unsigned long long)prev, g_nop_null_run, g_nop_null_run >= 8 ? ": inlining OFF" : "");
+        return;
+    }
+    g_nop_null_run = 0;
+    const int64_t delta = (int64_t)(c->up - p);
     if (g_nop_delta == 0)
         g_nop_delta = delta;
-    if (!p || (delta != (int64_t)s.words && delta != (int64_t)s.words + 1))
+    if (delta != (int64_t)s.words && delta != (int64_t)s.words + 1)
     {
         /* not what this code expects of sceAgcCbNop: leave its NOP (harmless) and stop inlining */
         g_inline_on = false;
@@ -1572,7 +1640,19 @@ static void present_now(const present_job &j)
             if (flip_retry(h, (int32_t)j.f.buf, (int32_t)j.f.mode, (int64_t)j.f.arg, 30) == 0)
                 g_vo_flips++;
             g_real_fallback_flips++;
-            stop_loop("a real flip into our buffers failed");
+            /* 2026-12-03: a pause (re-arms after 100 ms idle, like the toggle), not the end of frame generation for
+             * the session; only the third failure within 10 s is an error stop */
+            static uint64_t fail_tsc[3] = {0, 0, 0};
+            static uint32_t fail_n = 0;
+            const uint64_t now = tsc();
+            fail_tsc[fail_n % 3] = now;
+            fail_n++;
+            g_real_flip_fails++;
+            const uint64_t oldest = fail_tsc[fail_n % 3]; /* the failure 3 back (0: fewer so far) */
+            if (fail_n >= 3 && oldest && TSC_NS(oldest, now) < 10000000000ull)
+                stop_loop("a real flip into our buffers failed (3 times in 10 s)");
+            else
+                fg_pause("a real flip into our buffers failed (re-arms)");
         }
     }
     menu_status(g_real_flips, g_submit_ok);
@@ -2041,17 +2121,30 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #endif
 
     /* 2. the game rendered it: into the ring - this frame's ring image was frame seq-3's, so chain seq-2 (which
-     *    samples it) must be over and present seq-3 (which shows it) done (normally long since) */
+     *    samples it) must be over and present seq-3 (which shows it) done (normally long since). After a Reset() the
+     *    image may have held a later frame u: then chains u and u+1 (it is their current and previous frame) must be
+     *    over - at most seq-1, this frame's own chain comes later - and present u done. */
     if (f.label)
         (void)wait_label(f.label);
+    uint64_t user = seq - 3;
+    if (g_ring_track_on)
+    {
+        const uint64_t u = ring_user_of(frame);
+        if (u && (int64_t)(u - (seq - 3)) > 0 && (int64_t)(u - seq) < 0)
+        {
+            user = u;
+            g_ring_reuse_waits++;
+        }
+    }
+    const uint64_t need_started = (int64_t)((user + 1) - (seq - 1)) < 0 ? user + 1 : seq - 1;
     const uint64_t w0 = tsc();
     bool waited = false;
     /* 2026-12-01: while the frame capture writes (~300 ms an image on the present thread), the worker must not refill
      * the ring image or let a chain overwrite the output image being saved: torn captures otherwise (a real frame
      * from two frames, seen at 25478). The game stalls for the capture either way; wait for it (up to 4 s). */
     const bool capturing = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
-    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 ||
-           (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 3)) < 0)
+    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - need_started) < 0 ||
+           (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - user) < 0)
     {
         waited = true;
         if (TSC_NS(w0, tsc()) > (capturing ? 4000000000ull : 500000000ull))
@@ -2073,6 +2166,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     }
     const uint64_t t0 = tsc();
     frame_copy(frame, src, (size_t)g_buf_bytes, true);
+    ring_user_set(frame, seq);
     const uint64_t t1 = tsc();
     g_copyin_ns += TSC_NS(t0, t1);
 
