@@ -98,6 +98,147 @@ static int simulate(struct choice c, int frames, double phase, double jitter, ui
     return even;
 }
 
+/* ---- the adaptive base fallback (pm_adapt_step), driven by synthetic traces ----
+ * a trace: per 2 s window, the game's frame interval (ms, with a spread), and label wait + chain per frame (ms); the
+ * floor's own effect is modelled: with the floor on, the game is held to 4 vblanks (33.4 ms) at least */
+#define TARGET_NS 25025000ull /* 3 vblanks at 119.88 Hz: 40 -> 120 */
+#define FLOOR_NS 33367000ull
+struct trace_out
+{
+    int changes, engages, releases, on_at_end;
+    uint64_t min_gap_ns; /* the shortest time between two changes */
+};
+/* interval_ms(t) and busy_ms(t): the game's frame time and its GPU work (label wait + chain) at time t (s) */
+typedef double (*trace_fn)(double t, int floor_on);
+static struct trace_out run_trace(trace_fn interval_ms, trace_fn busy_ms, double seconds, int eligible)
+{
+    struct pm_adapt a;
+    pm_adapt_init(&a);
+    struct trace_out o = {0, 0, 0, 0, UINT64_MAX};
+    uint64_t t_ns = 0, last_change = 0;
+    int have_change = 0;
+    uint32_t seed = 777u;
+    while (t_ns < (uint64_t)(seconds * 1e9))
+    {
+        const double t = (double)t_ns / 1e9;
+        double iv = interval_ms(t, a.on);
+        if (a.on && iv * 1e6 < (double)FLOOR_NS)
+            iv = (double)FLOOR_NS / 1e6; /* the floor's limiter */
+        if (!a.on && iv * 1e6 < (double)TARGET_NS)
+            iv = (double)TARGET_NS / 1e6; /* the period's limiter */
+        struct pm_adapt_window w = {PM_ADAPT_WINDOW_NS, 0, 0, 0, 0, 0};
+        uint64_t sum = 0;
+        double elapsed = 0;
+        while (elapsed < 2000.0)
+        {
+            seed = seed * 1103515245u + 12345u;
+            const double jit = ((double)((seed >> 8) & 0xffff) / 65536.0 - 0.5) * 0.1 * iv; /* +-5 % */
+            const double d = iv + jit;
+            elapsed += d;
+            sum += (uint64_t)(d * 1e6);
+            w.n++;
+            if (d * 1e6 * 4 > (double)TARGET_NS * 5)
+                w.late++;
+        }
+        w.mean_ns = sum / w.n;
+        w.busy_n = w.n;
+        w.busy_mean_ns = (uint64_t)(busy_ms(t, a.on) * 1e6);
+        const int r = pm_adapt_step(&a, eligible != 0, TARGET_NS, &w);
+        if (r)
+        {
+            o.changes++;
+            if (have_change && t_ns - last_change < o.min_gap_ns)
+                o.min_gap_ns = t_ns - last_change;
+            have_change = 1;
+            last_change = t_ns;
+        }
+        t_ns += PM_ADAPT_WINDOW_NS;
+    }
+    o.engages = (int)a.engages;
+    o.releases = (int)a.releases;
+    o.on_at_end = a.on;
+    return o;
+}
+static double iv_base30(double t, int on) { (void)t, (void)on; return 33.4; }    /* a base PS5: 30 fps whatever */
+static double iv_capable(double t, int on) { (void)t, (void)on; return 24.0; }   /* holds 40 */
+static double iv_border(double t, int on) { (void)t, (void)on; return 27.5; }    /* 1.10 x: below the mark */
+static double busy_heavy(double t, int on) { (void)t, (void)on; return 28.0; }   /* GPU saturated */
+static double busy_light(double t, int on) { (void)t, (void)on; return 12.0; }   /* room: a CPU-limited game */
+/* a heavy scene for 60 s, then a light menu (the GPU has room and the game holds 40) */
+static double iv_scene(double t, int on) { (void)on; return t < 60.0 ? 33.4 : 24.0; }
+static double busy_scene(double t, int on) { (void)on; return t < 60.0 ? 28.0 : 12.0; }
+static void adapt_tests(void)
+{
+    struct trace_out o;
+    /* GPU-limited at 30: the floor comes in the first window and stays */
+    o = run_trace(iv_base30, busy_heavy, 120.0, 1);
+    printf("adaptive: base GPU-limited -> changes %d on %d\n", o.changes, o.on_at_end);
+    CHECK(o.engages == 1 && o.releases == 0 && o.on_at_end, "GPU-limited: engages %d releases %d", o.engages,
+          o.releases);
+    /* holds the period: never */
+    o = run_trace(iv_capable, busy_light, 120.0, 1);
+    CHECK(o.changes == 0, "capable: %d changes", o.changes);
+    /* 1.10 x the period, few late: below the mark */
+    o = run_trace(iv_border, busy_heavy, 120.0, 1);
+    CHECK(o.changes == 0, "borderline: %d changes", o.changes);
+    /* not eligible (stock 30 fps, a 60 Hz screen, /data/ps5-fg-noadapt): never */
+    o = run_trace(iv_base30, busy_heavy, 120.0, 0);
+    CHECK(o.changes == 0, "not eligible: %d changes", o.changes);
+    /* a heavy scene, then room: on at once, off 10 s into the light part, and not back */
+    o = run_trace(iv_scene, busy_scene, 180.0, 1);
+    printf("adaptive: scene then menu -> engages %d releases %d on at end %d\n", o.engages, o.releases, o.on_at_end);
+    CHECK(o.engages == 1 && o.releases == 1 && !o.on_at_end, "scene: engages %d releases %d", o.engages, o.releases);
+    CHECK(o.min_gap_ns >= 60000000000ull, "scene: released after %.1f s", (double)o.min_gap_ns / 1e9);
+    /* hysteresis: a game limited by its CPU at 30 (its GPU work light) - the floor goes, comes back, and the wait
+     * doubles each time: at most a handful of changes in 10 minutes, never two in one window (a release that was
+     * wrong costs one 2 s window of the uneven cadence before the floor is back) */
+    o = run_trace(iv_base30, busy_light, 600.0, 1);
+    printf("adaptive: CPU-limited 10 min -> changes %d (engages %d releases %d), shortest gap %.1f s\n", o.changes,
+           o.engages, o.releases, (double)o.min_gap_ns / 1e9);
+    CHECK(o.changes <= 12, "oscillation: %d changes in 10 min", o.changes);
+    CHECK(o.min_gap_ns >= 2000000000ull, "oscillation: two changes %.1f s apart", (double)o.min_gap_ns / 1e9);
+    {
+        /* the release waits grow: 10, 20, 40, 80, 160, 320, 320 ... */
+        struct pm_adapt a;
+        pm_adapt_init(&a);
+        struct pm_adapt_window slow = {PM_ADAPT_WINDOW_NS, 60, 60, 33400000ull, 60, 12000000ull};
+        uint64_t holds[7] = {0};
+        int k = 0;
+        for (int i = 0; i < 4000 && k < 7; i++)
+        {
+            const int was = a.on;
+            (void)pm_adapt_step(&a, true, TARGET_NS, &slow);
+            if (!was && a.on)
+                holds[k++] = a.hold_ns;
+        }
+        CHECK(holds[0] == 10000000000ull && holds[1] == 20000000000ull && holds[2] == 40000000000ull &&
+                  holds[3] == 80000000000ull && holds[4] == 160000000000ull && holds[5] == 320000000000ull &&
+                  holds[6] == 320000000000ull,
+              "hold sequence %llu %llu %llu %llu %llu %llu %llu", (unsigned long long)holds[0],
+              (unsigned long long)holds[1], (unsigned long long)holds[2], (unsigned long long)holds[3],
+              (unsigned long long)holds[4], (unsigned long long)holds[5], (unsigned long long)holds[6]);
+    }
+    {
+        /* too few intervals (a load, a pause): no decision; no measurements while on: no progress either way */
+        struct pm_adapt a;
+        pm_adapt_init(&a);
+        struct pm_adapt_window few = {PM_ADAPT_WINDOW_NS, 5, 5, 60000000ull, 5, 12000000ull};
+        CHECK(pm_adapt_step(&a, true, TARGET_NS, &few) == 0 && !a.on, "few intervals decided");
+        struct pm_adapt_window slow = {PM_ADAPT_WINDOW_NS, 60, 0, 33400000ull, 60, 12000000ull};
+        CHECK(pm_adapt_step(&a, true, TARGET_NS, &slow) == 1 && a.on, "slow mean did not engage");
+        struct pm_adapt_window none = {PM_ADAPT_WINDOW_NS, 60, 60, 33400000ull, 0, 0};
+        for (int i = 0; i < 20; i++)
+            CHECK(pm_adapt_step(&a, true, TARGET_NS, &none) == 0, "released without measurements");
+        CHECK(a.on && a.calm_ns == 0, "calm moved without measurements");
+        /* 20 % late with a mean under 1.15 x: engages too */
+        pm_adapt_init(&a);
+        struct pm_adapt_window late = {PM_ADAPT_WINDOW_NS, 80, 16, 27000000ull, 80, 28000000ull};
+        CHECK(pm_adapt_step(&a, true, TARGET_NS, &late) == 1, "20 %% late did not engage");
+        /* losing eligibility releases at once */
+        CHECK(pm_adapt_step(&a, false, TARGET_NS, &late) == -1 && !a.on, "ineligible did not release");
+    }
+}
+
 struct row
 {
     double hz;
@@ -187,6 +328,7 @@ int main(void)
         CHECK(pm_out_rate_for(1, 4 * vb - 3, vb) == 1, "rounding");
         CHECK(pm_out_rate_for(1, 4 * vb, 0) == 0, "no vblank -> 0");
     }
+    adapt_tests();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

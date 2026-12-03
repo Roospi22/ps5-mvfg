@@ -66,6 +66,20 @@ static volatile uint32_t g_gens = 1;            /* generated frames per real fra
  * 30 fps at 120 Hz with 1 generated -> 1. Recomputed wherever the period changes. */
 static volatile int32_t g_out_rate = 0;
 static uint32_t g_rate_calls_logged = 0; /* the first rate changes with the hook in go to the events file */
+/* the adaptive base fallback (pacing_math.h, pm_adapt_step): a floor of 4 vblanks under the period while the GPU cannot
+ * hold the period a frame-rate patch asked for at 120 Hz. The hook adds its intervals, the worker judges them every 2 s
+ * (adapt_poll) and the live gens path applies the floor (poll_live_switches). /data/ps5-fg-noadapt turns it off. */
+static volatile uint32_t g_adapt_floor = 0;          /* 0 or PM_ADAPT_FLOOR_VB: vblanks the period is never under */
+static volatile uint64_t g_ad_target_ticks = 0;      /* the period aimed at without the floor (the hook's late mark) */
+static volatile uint64_t g_ad_sum = 0;               /* the hook's intervals since the last window: their sum, */
+static volatile uint32_t g_ad_n = 0, g_ad_late = 0;  /* count and those later than 1.25 x the period */
+static pm_adapt g_adapt = {0, 0, PM_ADAPT_HOLD_NS, PM_ADAPT_NEVER, 0, 0};
+static bool g_adapt_off = false;
+static uint64_t g_adapt_changes = 0;
+/* the chain's GPU time (present thread): from seeing label k+1 (the game's next frame done, the chain starts after it)
+ * to seeing marker k (the chain done), when the present thread waited for both */
+static volatile uint64_t g_chain_ns = 0, g_chain_n = 0, g_chain_max_ns = 0;
+static uint64_t g_label_waits = 0; /* wait_label calls (g_label_wait_ns is their total) */
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
@@ -496,13 +510,17 @@ static uint64_t game_vblanks(uint64_t vb)
  * than the game's frame */
 static uint64_t period_for(uint32_t gens, uint64_t vb)
 {
-    return pm_period_for(gens, vb, game_vblanks(vb));
+    const uint64_t k = game_vblanks(vb), fl = g_adapt_floor; /* the adaptive floor (adapt_poll) when on */
+    return pm_period_for(gens, vb, fl > k ? fl : k);
 }
 static void measure_refresh(int32_t handle)
 {
     int32_t rc = 0;
     const uint64_t vb = fit_vblank(handle, 240, &rc);
     g_refresh_rc = rc;
+    /* a new refresh: the adaptive floor starts over (adapt_poll judges the new period from scratch) */
+    pm_adapt_init(&g_adapt);
+    g_adapt_floor = 0;
     const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
     game_fps_read();
     uint32_t gens = 1;
@@ -578,6 +596,75 @@ static const char *fg_off_reason(void)
     return "toggled off";
 }
 
+/* the adaptive base fallback's window (pacing_math.h): every ~2 s while frame generation runs, from the worker's poll */
+static void adapt_poll(void)
+{
+    static uint64_t last = 0, lw_ns0 = 0, lw_n0 = 0, ch_ns0 = 0, ch_n0 = 0;
+    const uint64_t now = tsc();
+    const bool off = sw_on("/data/ps5-fg-noadapt");
+    if (off != g_adapt_off)
+    {
+        g_adapt_off = off;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: adaptive base fallback %s\n",
+             off ? "OFF (/data/ps5-fg-noadapt)" : "on");
+    }
+    const uint64_t vb = g_vblank_ticks;
+    const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
+    const uint64_t k = game_vblanks(vb);
+    uint32_t want0 = g_gens_auto; /* what runs without the floor */
+    if (sw_on("/data/ps5-fg-gens0"))
+        want0 = 0;
+    else if (sw_on("/data/ps5-fg-gens1"))
+        want0 = 1;
+    const uint64_t target = pm_period_for(want0, vb, k);
+    g_ad_target_ticks = target;
+    const bool restart = last == 0 || g_stopped || !g_loop_ready;
+    if (!restart && TSC_NS(last, now) < PM_ADAPT_WINDOW_NS)
+        return;
+    const uint32_t n = __atomic_exchange_n(&g_ad_n, 0u, __ATOMIC_ACQ_REL);
+    const uint32_t late = __atomic_exchange_n(&g_ad_late, 0u, __ATOMIC_ACQ_REL);
+    const uint64_t sum = __atomic_exchange_n(&g_ad_sum, 0ull, __ATOMIC_ACQ_REL);
+    const uint64_t lw_ns = g_label_wait_ns, lw_n = g_label_waits;
+    const uint64_t ch_ns = __atomic_load_n(&g_chain_ns, __ATOMIC_ACQUIRE), ch_n = __atomic_load_n(&g_chain_n, __ATOMIC_ACQUIRE);
+    if (restart)
+    {
+        /* paused, stopped or the first poll: no window across it */
+        last = now, lw_ns0 = lw_ns, lw_n0 = lw_n, ch_ns0 = ch_ns, ch_n0 = ch_n;
+        return;
+    }
+    pm_adapt_window w = {};
+    w.span_ns = TSC_NS(last, now);
+    w.n = n;
+    w.late = late;
+    w.mean_ns = n ? TSC_NS(0, sum / n) : 0;
+    const uint64_t dlw = lw_n - lw_n0, dch = ch_n - ch_n0;
+    w.busy_n = (uint32_t)(dlw < dch ? dlw : dch);
+    w.busy_mean_ns = (dlw ? (lw_ns - lw_ns0) / dlw : 0) + (dch ? (ch_ns - ch_ns0) / dch : 0);
+    last = now, lw_ns0 = lw_ns, lw_n0 = lw_n, ch_ns0 = ch_ns, ch_n0 = ch_n;
+    /* only where the game measures its frame time (a frame-rate patch: any rate is its right speed), at ~120 Hz, with
+     * generated frames, and where the game's frame is under 4 vblanks (stock 30 fps already is 4: never acts there) */
+    const bool eligible = !off && g_game_step == GT_STEP_PATCHED && hz >= 100.0 && k < PM_ADAPT_FLOOR_VB && want0 >= 1;
+    const uint64_t target_ns = TSC_NS(0, target);
+    const int r = pm_adapt_step(&g_adapt, eligible, target_ns, &w);
+    if (r == 0)
+        return;
+    g_adapt_floor = g_adapt.on ? PM_ADAPT_FLOOR_VB : 0u;
+    g_adapt_changes++;
+    if (r > 0)
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "adaptive: the game's frames come every %.1f ms on average (%u of %u later than 1.25 x) against a %.1f ms "
+             "period - floor of %u vblanks ON (an even %.1f fps base; back after %llu s with label wait + chain under "
+             "%.1f ms)\n",
+             (double)w.mean_ns / 1e6, late, n, (double)target_ns / 1e6, PM_ADAPT_FLOOR_VB,
+             hz / (double)PM_ADAPT_FLOOR_VB, (unsigned long long)(g_adapt.hold_ns / 1000000000ull),
+             (double)target_ns * 0.7 / 1e6);
+    else
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "adaptive: floor OFF - %s (label wait + chain %.1f ms a frame, the period %.1f ms)\n",
+             eligible ? "the GPU has had room for the period" : "no longer applies (switch, refresh or mode)",
+             (double)w.busy_mean_ns / 1e6, (double)target_ns / 1e6);
+}
+
 /* the live switches, read with the toggle (twice a second): how many generated frames per real one
  * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
  * limiter to (gens + 1) vblanks, never shorter than the game's frame (so OFF keeps the game's own pace, not the
@@ -588,18 +675,31 @@ static void poll_live_switches(void)
     struct stat st;
     menu_poll(); /* the menu's changed values -> the switches read below (they apply at once) */
     dcbp_poll(); /* dcbprobe: arm on /data/ps5-fg-dcbdump, write the dump once captured */
+    adapt_poll(); /* the adaptive base fallback: may set or clear g_adapt_floor */
     uint32_t want = g_gens_auto;
+    const uint32_t floor_vb = g_adapt_floor;
+    if (floor_vb)
+    {
+        /* the floor's period split evenly: 4 vblanks -> 1 generated, flip rate 1 (pacing_math.h) */
+        const uint32_t g = pm_gens_for(g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0, floor_vb,
+                                       sw_on("/data/ps5-fg-uneven"));
+        if (g < want)
+            want = g;
+    }
     if (sw_on("/data/ps5-fg-gens0"))
         want = 0;
     else if (sw_on("/data/ps5-fg-gens1"))
         want = 1;
-    if (want != g_gens)
+    static uint32_t applied_floor = 0;
+    if (want != g_gens || floor_vb != applied_floor)
     {
         const uint32_t was = g_gens;
+        applied_floor = floor_vb;
         g_period_ticks = period_for(want, g_vblank_ticks); /* never faster than the game's frame (game_fps_read) */
         g_gens = want;
         g_out_rate = pm_out_rate_for(want, g_period_ticks, g_vblank_ticks);
-        g_gens_changes++;
+        if (was != want)
+            g_gens_changes++;
         if (was == 0 && g_backend)
             g_backend->Reset();
         flog("/data/ps5-framegen-logs/ps5-worker.txt",
@@ -739,7 +839,7 @@ static void label_counters_append(void)
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu\n"
          "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
          "guard_timeouts %llu flip_retries %llu vo_flips %llu | flip_rate %d rate_hook %s game_rate_calls %llu "
-         "held %llu last_wish %d\n"
+         "held %llu last_wish %d | adaptive %s floor_vb %u changes %llu\n"
          "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
          "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
          "fallbacks %llu label_now %u\n",
@@ -755,6 +855,8 @@ static void label_counters_append(void)
          (unsigned long long)g_vo_flips, (int)g_out_rate,
          !g_orig_setfliprate ? "not_installed" : g_rate_hook_off ? "off" : "on",
          (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
+         g_adapt_off ? "off" : g_adapt.on ? "FLOOR" : "watching", (unsigned)g_adapt_floor,
+         (unsigned long long)g_adapt_changes,
          g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
          (unsigned long long)g_arms, (unsigned long long)g_pauses, (unsigned long long)g_real_fallback_flips,
          g_vkdevice ? ps5vk_debug_compute_barrier(g_vkdevice) : 9u, (unsigned long long)g_flip_seq,
@@ -777,11 +879,13 @@ static bool wait_label(uint32_t seq)
         if ((int32_t)(*g_label - seq) >= 0)
         {
             g_label_wait_ns += TSC_NS(t0, tsc());
+            g_label_waits++;
             return true;
         }
         if (TSC_NS(t0, tsc()) > 500000000ull) /* 0.5 s: something is wrong; flip anyway */
         {
             g_label_wait_ns += TSC_NS(t0, tsc());
+            g_label_waits++;
             g_label_timeouts++;
             return false;
         }
@@ -1224,11 +1328,26 @@ static void present_frame_job(const frame_job &j)
             /* the chain runs after the game's next frame: wait for its marker (up to 300 ms) */
             const uint64_t m0 = tsc();
             bool reached = false;
+            uint64_t t_lab = 0; /* when label seq+1 was first seen: the chain starts on the GPU right after it */
             while (!(reached = marker_reached(j.seq)))
             {
                 if (TSC_NS(m0, tsc()) > 300000000ull)
                     break;
+                if (!t_lab)
+                {
+                    ps5vk_flush_cpu_cache((const void *)g_label, 4);
+                    if ((int32_t)(*g_label - (uint32_t)(j.seq + 1)) >= 0)
+                        t_lab = tsc();
+                }
                 usleep(100);
+            }
+            if (reached && t_lab)
+            {
+                const uint64_t c = TSC_NS(t_lab, tsc());
+                __atomic_add_fetch(&g_chain_ns, c, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_chain_n, 1ull, __ATOMIC_RELEASE);
+                if (c > g_chain_max_ns)
+                    g_chain_max_ns = c;
             }
             g_marker_wait_ns += TSC_NS(m0, tsc());
             if (TSC_NS(m0, tsc()) > 30000000ull)
@@ -1627,6 +1746,15 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             g_loop_start_tsc = now;
         {
             static uint64_t prev_entry = 0;
+            /* the adaptive base fallback's measurement: the game's frame intervals (a pause or a load is left out) */
+            const uint64_t tgt = g_ad_target_ticks;
+            if (prev_entry != 0 && tgt && now - prev_entry < 4 * tgt)
+            {
+                __atomic_add_fetch(&g_ad_sum, now - prev_entry, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_ad_n, 1u, __ATOMIC_RELAXED);
+                if ((now - prev_entry) * 4 > tgt * 5)
+                    __atomic_add_fetch(&g_ad_late, 1u, __ATOMIC_RELAXED);
+            }
             if (prev_entry != 0 && (now - prev_entry) > g_period_ticks + g_period_ticks * 2 / 5)
                 EV("%llu ms: game gap %llu ms before flip %llu (worker done %llu)\n", (unsigned long long)ev_ms(),
                    (unsigned long long)(TSC_NS(prev_entry, now) / 1000000ull), (unsigned long long)(g_flip_seq + 1),
