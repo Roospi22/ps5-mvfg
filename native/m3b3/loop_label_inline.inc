@@ -17,9 +17,13 @@
  *  - presentation: our 4 registered buffers in rotation; before writing one, wait until VideoOut shows
  *    neither it nor a queued flip of it (the per-buffer guard: its last flip must be older than the one on
  *    screen). 3 flips per frame need that; the paced loop's two fixed pairs only fit 2.
- *  - pause/stop restore the game's own flip rate (the period's vblanks - 1: 1 = 30 at 60 Hz, 2 = 40 at 120 Hz). */
+ *  - pause/stop restore the game's own flip rate (the period's vblanks - 1: 1 = 30 at 60 Hz, 2 = 40 at 120 Hz).
+ *  - base PS5 pacing (2026-12-03): where the game's frame is 4 vblanks (30 fps at 120 Hz) it is 1 generated frame and
+ *    VideoOut's flip rate 1 (g_out_rate), every image held 2 vblanks, instead of 2 generated held 1, 1, 2
+ *    (pacing_math.h; /data/ps5-fg-uneven keeps the old choice). */
 
 #include <sys/stat.h>
+#include "pacing_math.h" /* the pacing arithmetic, shared with the host test (tests/pacing_test.c) */
 
 #define FLIP_RING 16
 struct label_slot
@@ -57,6 +61,10 @@ static uint64_t g_tsc_hz = 1596300119ull;       /* replaced by the kernel's figu
 static uint64_t g_period_ticks = 53210004ull;   /* the base frame period; measure_refresh sets it */
 static uint64_t g_vblank_ticks = 26605002ull;   /* one vblank, measured */
 static volatile uint32_t g_gens = 1;            /* generated frames per real frame: 1 or 2 */
+/* base PS5 pacing (2026-12-03): VideoOut's flip rate while we run - vblanks each shown image is held, minus 1
+ * (pm_out_rate_for). 0 (every vblank) except where the period's vblanks split evenly over more than one per image:
+ * 30 fps at 120 Hz with 1 generated -> 1. Recomputed wherever the period changes. */
+static volatile int32_t g_out_rate = 0;
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
@@ -478,23 +486,16 @@ static void game_fps_read(void)
         g_game_fps = 0, g_game_fps_why = "a frame-rate patch (UNLOCKED / FULL / the PS Patch System's): the game "
                                          "measures its frame time - any rate is its speed";
 }
-/* how many vblanks one game frame needs (0 = no need): a 2 % margin keeps 40 fps at 119.88 Hz three vblanks */
+/* how many vblanks one game frame needs (0 = no need): pacing_math.h */
 static uint64_t game_vblanks(uint64_t vb)
 {
-    if (!g_game_fps || !vb)
-        return 0;
-    const double need = (double)g_tsc_hz / (double)g_game_fps / (double)vb - 0.02;
-    uint64_t k = need > 0.0 ? (uint64_t)need : 0;
-    if ((double)k < need)
-        k++;
-    return k;
+    return pm_game_vblanks(g_tsc_hz, g_game_fps, vb);
 }
 /* the limiter's period for a generated count: (gens + 1) vblanks - each frame on screen for one - and never shorter
  * than the game's frame */
 static uint64_t period_for(uint32_t gens, uint64_t vb)
 {
-    const uint64_t k = game_vblanks(vb);
-    return vb * (k > gens + 1 ? k : (uint64_t)gens + 1);
+    return pm_period_for(gens, vb, game_vblanks(vb));
 }
 static void measure_refresh(int32_t handle)
 {
@@ -504,13 +505,12 @@ static void measure_refresh(int32_t handle)
     const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
     game_fps_read();
     uint32_t gens = 1;
+    const bool uneven = sw_on("/data/ps5-fg-uneven"); /* the A/B: the old choice, 1, 1, 2 at 30 fps and 120 Hz */
     if (rc == 0 && hz > 20.0 && hz < 300.0)
     {
-        gens = hz >= 100.0 ? 2u : 1u;
-        /* the game's frame decides it when known: 30 fps at 60 Hz -> 1, 40 at 120 Hz -> 2, 60 at 60 Hz -> 0 */
-        const uint64_t k = game_vblanks(vb);
-        if (k)
-            gens = k - 1 < 2 ? (uint32_t)(k - 1) : 2u;
+        /* the game's frame decides it when known: 30 fps at 60 Hz -> 1, 40 at 120 Hz -> 2, 60 at 60 Hz -> 0, and 30
+         * at 120 Hz -> 1 (an even split of its 4 vblanks: pacing_math.h) */
+        gens = pm_gens_for(hz, game_vblanks(vb), uneven);
         g_vblank_ticks = vb;
     }
     /* the owner can force one generated frame at 120 Hz (e.g. 60 fps base): the file's existence */
@@ -522,6 +522,7 @@ static void measure_refresh(int32_t handle)
     g_period_ticks = period_for(gens, g_vblank_ticks);
     g_gens = gens;
     g_gens_auto = gens;
+    g_out_rate = pm_out_rate_for(gens, g_period_ticks, g_vblank_ticks);
     /* the game's own rate for this period when we stop (interval = vblanks per real frame; VideoOut's rates go to 2) */
     {
         const uint64_t iv = g_vblank_ticks ? g_period_ticks / g_vblank_ticks : 2;
@@ -533,16 +534,26 @@ static void measure_refresh(int32_t handle)
     else
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "game frame rate: free (step %08x) - %s\n", g_game_step, g_game_fps_why);
     if (g_game_fps && game_vblanks(g_vblank_ticks) > (uint64_t)gens + 1)
-        flog("/data/ps5-framegen-logs/ps5-worker.txt",
-             "game frame rate: %u fps does not fill %.2f Hz with %u generated per real frame - the game is kept at %u "
-             "(its right speed) and some frames stay on screen longer; Frame rate -> 40 LOCK gives an even 40 -> 120\n",
-             g_game_fps, hz, gens, g_game_fps);
+    {
+        if (g_out_rate > 0)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "game frame rate: %u fps at %.2f Hz with %u generated per real frame: every image held %d vblanks "
+                 "(VideoOut flip rate %d) - an even cadence%s\n",
+                 g_game_fps, hz, gens, (int)g_out_rate + 1, (int)g_out_rate,
+                 uneven ? " (/data/ps5-fg-uneven ignored: it divides anyway)" : "");
+        else
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "game frame rate: %u fps does not fill %.2f Hz with %u generated per real frame - the game is kept at "
+                 "%u (its right speed) and some frames stay on screen longer%s; Frame rate -> 40 LOCK gives an even "
+                 "40 -> 120\n",
+                 g_game_fps, hz, gens, g_game_fps, uneven ? " (/data/ps5-fg-uneven: the old uneven choice, A/B)" : "");
+    }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "refresh: handle %d wait rc 0x%08x vblank %.3f ms (%.2f Hz) -> %u generated per real frame, base %.2f fps, "
-         "limiter %llu ticks, restore flip rate %d\n",
+         "limiter %llu ticks, flip rate %d, restore flip rate %d\n",
          (int)handle, (unsigned)rc, vb ? (double)vb * 1000.0 / (double)g_tsc_hz : 0.0, hz, gens,
          g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0, (unsigned long long)g_period_ticks,
-         (int)g_game_flip_rate);
+         (int)g_out_rate, (int)g_game_flip_rate);
 }
 
 /* ---- the owner's toggle: the directory /data/ps5-fg-off means off (native/tools/fg_toggle.py) ---- */
@@ -586,12 +597,14 @@ static void poll_live_switches(void)
         const uint32_t was = g_gens;
         g_period_ticks = period_for(want, g_vblank_ticks); /* never faster than the game's frame (game_fps_read) */
         g_gens = want;
+        g_out_rate = pm_out_rate_for(want, g_period_ticks, g_vblank_ticks);
         g_gens_changes++;
         if (was == 0 && g_backend)
             g_backend->Reset();
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: %u -> %u generated per real frame (limiter %llu ticks = %.2f fps base)\n",
-             was, want, (unsigned long long)g_period_ticks,
-             g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "live: %u -> %u generated per real frame (limiter %llu ticks = %.2f fps base, flip rate %d)\n", was, want,
+             (unsigned long long)g_period_ticks, g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0,
+             (int)g_out_rate);
     }
     /* the driver's two live switches (patch_driver_ps5flags.py): no suspend point per submission step, no
      * in-stream barrier per compute dispatch - A/B levers for the ~10 ms the game loses per frame (item 39) */
@@ -1360,7 +1373,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     {
         /* every vblank on the handle while we run (the hook holds the game at its base rate) */
         g_handle = (int64_t)h;
-        g_rate_rc = sceVideoOutSetFlipRate(h, 0);
+        g_rate_rc = sceVideoOutSetFlipRate(h, g_out_rate); /* 0, or 1 where images are held 2 vblanks (pacing_math.h) */
         g_rate_calls++;
     }
     const uint32_t gens = g_gens;
@@ -1736,12 +1749,13 @@ static void refresh_track(void)
     const uint64_t nv = (cur * 3 + vb) / 4; /* a quarter of the way: steady against one noisy reading */
     g_vblank_ticks = nv;
     g_period_ticks = period_for(g_gens, nv);
+    g_out_rate = pm_out_rate_for(g_gens, g_period_ticks, nv);
     if (logged < 12)
     {
         logged++;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "refresh: tracked %.4f ms (%.3f Hz), limiter now %.4f fps\n",
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "refresh: tracked %.4f ms (%.3f Hz), limiter now %.4f fps, flip rate %d\n",
              (double)vb * 1000.0 / (double)g_tsc_hz, (double)g_tsc_hz / (double)vb,
-             (double)g_tsc_hz / (double)g_period_ticks);
+             (double)g_tsc_hz / (double)g_period_ticks, (int)g_out_rate);
     }
 }
 /* 2026-12-02: a job module_start hands to the frame worker and waits for - for the worker's 8 MiB stack. On 13.00 under
