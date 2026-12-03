@@ -24,6 +24,7 @@
 
 #include "reghook_blob.h"
 #include "reg_shared.h"
+#include "game_gone.h" /* a closing game is never touched again (2026-12-03) */
 #include "fw_profiles.h"
 
 #define TITLE_ID "PPSA38500"
@@ -114,13 +115,14 @@ static pid_t find_game(void) {
             break;
         app_info_t ai;
         memset(&ai, 0, sizeof(ai));
-        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
+        if (!gg_closing(ki) && sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
             for (size_t o = 0; o + 9 <= sizeof(ai); o++)
                 if (memcmp((const char *)&ai + o, TITLE_ID, 9) == 0)
                     found = ki->ki_pid;
         p += ki->ki_structsize;
     }
     free(buf);
+    gg_found(found); /* a latched pid that is a live game again: a new process */
     return found;
 }
 /* While no PPSA38500 game is found: name what does run, once per title ID - a game under another title ID (another
@@ -188,26 +190,34 @@ static void report_other_games(void) {
     }
     free(buf);
 }
-static int proc_alive(pid_t pid) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
-    static unsigned char buf[8192];
-    size_t len = sizeof(buf);
-    return (sysctl(mib, 4, buf, &len, NULL, 0) == 0 && len != 0 && ((struct kinfo_proc *)buf)->ki_pid == pid);
+static int proc_alive(pid_t pid) { /* exiting or a zombie is not alive any more (game_gone.h) */
+    return gg_state(pid) >= 0;
 }
+/* -1 gone (no such process, exiting or a zombie - game_gone.h latches it), 1 stopped, 0 running */
 static int proc_stopped(pid_t pid) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
-    static unsigned char buf[8192];
-    size_t len = sizeof(buf);
-    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0 || len == 0)
-        return -1;
-    return ((struct kinfo_proc *)buf)->ki_stat == 4;
+    return gg_state(pid);
+}
+/* game_gone.h (2026-12-03): the game's memory is never touched once it is closing - a line the first time */
+static int game_gone(pid_t pid) {
+    if (!gg_gone(pid))
+        return 0;
+    static pid_t told = 0;
+    if (told != pid) {
+        told = pid;
+        out("the game (pid %d) is closing (%s): its memory is not touched again\n", (int)pid, gg_why());
+    }
+    return 1;
 }
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
+    if (game_gone(pid))
+        return -1;
     return mdbg_copyout(pid, (intptr_t)addr, dst, n);
 }
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t tmp[16];
+    if (game_gone(pid))
+        return -1;
     if (n <= sizeof(tmp)) {
         if (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, tmp, n) == 0 &&
             memcmp(tmp, src, n) == 0)
