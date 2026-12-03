@@ -65,6 +65,7 @@ static volatile uint32_t g_gens = 1;            /* generated frames per real fra
  * (pm_out_rate_for). 0 (every vblank) except where the period's vblanks split evenly over more than one per image:
  * 30 fps at 120 Hz with 1 generated -> 1. Recomputed wherever the period changes. */
 static volatile int32_t g_out_rate = 0;
+static uint32_t g_rate_calls_logged = 0; /* the first rate changes with the hook in go to the events file */
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
@@ -656,6 +657,19 @@ static void poll_live_switches(void)
         }
     }
     {
+        /* the flip-rate hook's A/B (lsfg_test.cpp, setfliprate_hook): forward the game's calls, our rate every frame */
+        const bool off = sw_on("/data/ps5-fg-noratehook");
+        if (off != g_rate_hook_off)
+        {
+            g_rate_hook_off = off;
+            g_rate_applied = -1;
+            if (g_orig_setfliprate)
+                flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: flip rate hook %s\n",
+                     off ? "OFF (the game's calls go through, our rate set every frame)"
+                         : "on (the game's calls held while we run, our rate set on a change)");
+        }
+    }
+    {
         const bool hide = sw_on("/data/ps5-fg-hidegens");
         if (hide != g_hide_gens)
         {
@@ -698,6 +712,7 @@ static void fg_pause(const char *why)
     g_loop_end_tsc = tsc();
     if (g_handle >= 0)
         g_rate_restore_rc = sceVideoOutSetFlipRate((int32_t)g_handle, g_game_flip_rate);
+    g_rate_applied = -1; /* the next arm sets our rate again (setfliprate_hook forwards the game's meanwhile) */
     write_counters(why);
 }
 
@@ -723,7 +738,8 @@ static void label_counters_append(void)
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu\n"
          "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
-         "guard_timeouts %llu flip_retries %llu vo_flips %llu\n"
+         "guard_timeouts %llu flip_retries %llu vo_flips %llu | flip_rate %d rate_hook %s game_rate_calls %llu "
+         "held %llu last_wish %d\n"
          "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
          "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
          "fallbacks %llu label_now %u\n",
@@ -736,7 +752,10 @@ static void label_counters_append(void)
          (unsigned long long)g_tsc_hz, (long long)(g_handle >= 0 ? vo_pending((int32_t)g_handle) : -9),
          (long long)g_pending_max, (unsigned long long)g_bp_waits, (unsigned long long)(g_bp_wait_ns / 1000000ull),
          (unsigned long long)g_guard_waits, (unsigned long long)g_guard_timeouts, (unsigned long long)g_flip_retries,
-         (unsigned long long)g_vo_flips, g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
+         (unsigned long long)g_vo_flips, (int)g_out_rate,
+         !g_orig_setfliprate ? "not_installed" : g_rate_hook_off ? "off" : "on",
+         (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
+         g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
          (unsigned long long)g_arms, (unsigned long long)g_pauses, (unsigned long long)g_real_fallback_flips,
          g_vkdevice ? ps5vk_debug_compute_barrier(g_vkdevice) : 9u, (unsigned long long)g_flip_seq,
          (unsigned long long)g_worker_done, (unsigned long long)g_real_flips, (int)g_last_real_rc,
@@ -1371,10 +1390,26 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     const int32_t h = (int32_t)f.handle;
     if (!g_stopped)
     {
-        /* every vblank on the handle while we run (the hook holds the game at its base rate) */
+        /* every vblank on the handle while we run (the hook holds the game at its base rate) - or every 2nd where the
+         * images are held 2 vblanks (g_out_rate, pacing_math.h). With the game's SetFlipRate hooked (lsfg_test.cpp) the
+         * call is made only when the rate wanted changes and once after every arm / unpause (g_rate_applied -1); without
+         * the hook, on every frame as before (the game may have asked for 30 Hz since) */
         g_handle = (int64_t)h;
-        g_rate_rc = sceVideoOutSetFlipRate(h, g_out_rate); /* 0, or 1 where images are held 2 vblanks (pacing_math.h) */
-        g_rate_calls++;
+        const int32_t rate = g_out_rate;
+        if (!rate_hook_active() || rate != g_rate_applied || (int64_t)h != g_rate_applied_handle)
+        {
+            g_rate_rc = sceVideoOutSetFlipRate(h, rate);
+            g_rate_calls++;
+            if (rate_hook_active() && g_rate_calls_logged < 8)
+            {
+                g_rate_calls_logged++;
+                EV("%llu ms: VideoOut flip rate %d (was %d; the game asked %d, %llu calls, %llu held) rc 0x%08x\n",
+                   (unsigned long long)ev_ms(), (int)rate, (int)g_rate_applied, (int)g_game_rate_wish,
+                   (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (unsigned)g_rate_rc);
+            }
+            g_rate_applied = rate;
+            g_rate_applied_handle = (int64_t)h;
+        }
     }
     const uint32_t gens = g_gens;
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
