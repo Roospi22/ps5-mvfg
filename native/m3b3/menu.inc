@@ -340,6 +340,7 @@ static const mp_key MP_KEYS[] = {
     {"guard", IT_GUARD, {"on", "off", nullptr, nullptr, nullptr}},
     {"flow", IT_FLOW, {"auto", "50", "75", "100", nullptr}},
     {"antilag", IT_ANTILAG, {"off", "on", nullptr, nullptr, nullptr}},
+    {"below40", IT_ADAPT, {"30to60", "30to90", "stay", nullptr, nullptr}},
 };
 #define MP_NKEYS ((int)(sizeof(MP_KEYS) / sizeof(MP_KEYS[0])))
 
@@ -938,6 +939,7 @@ static void menu_read_switches(void)
     g_ival[IT_FLOW] = flag_on("flow100") ? 3 : flag_on("flow75") ? 2 : flag_on("flow50") ? 1 : 0;
     g_ival[IT_LSFGHDR] = flag_on("lsfg-hdr") ? 1 : 0;
     g_ival[IT_ANTILAG] = flag_on("antilag") ? 1 : 0;
+    g_ival[IT_ADAPT] = flag_on("noadapt") ? 2 : flag_on("adapt90") ? 1 : 0;
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
@@ -1001,6 +1003,8 @@ static void menu_write_switches(void)
     flag_set("flow100", g_ival[IT_FLOW] == 3);
     flag_set("lsfg-hdr", g_ival[IT_LSFGHDR] == 1);
     flag_set("antilag", g_ival[IT_ANTILAG] == 1); /* live: antilag_poll reads /data/ps5-fg-antilag */
+    flag_set("noadapt", g_ival[IT_ADAPT] == 2);   /* live: adapt_poll reads /data/ps5-fg-noadapt */
+    flag_set("adapt90", g_ival[IT_ADAPT] == 1);   /* live: the floor keeps 2 generated (poll_live_switches) */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on

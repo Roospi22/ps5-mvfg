@@ -842,7 +842,10 @@ static void adapt_poll(void)
     const uint64_t target = pm_period_for(want0, vb, k);
     g_ad_target_ticks = target;
     const bool restart = last == 0 || g_stopped || !g_loop_ready;
-    if (!restart && TSC_NS(last, now) < PM_ADAPT_WINDOW_NS)
+    /* Below 40 fps STAY (noadapt) takes the floor away at once, not at the window's end: the menu clears adapt90 in
+     * the same poll, and a floor kept up to 2 s longer would run 30 -> 60 in between */
+    const bool drop_now = off && g_adapt.on;
+    if (!restart && !drop_now && TSC_NS(last, now) < PM_ADAPT_WINDOW_NS)
         return;
     const uint32_t n = __atomic_exchange_n(&g_ad_n, 0u, __ATOMIC_ACQ_REL);
     const uint32_t late = __atomic_exchange_n(&g_ad_late, 0u, __ATOMIC_ACQ_REL);
@@ -928,9 +931,10 @@ static void poll_live_switches(void)
     const uint32_t floor_vb = g_adapt_floor;
     if (floor_vb)
     {
-        /* the floor's period split evenly: 4 vblanks -> 1 generated, flip rate 1 (pacing_math.h) */
+        /* the floor's period split evenly: 4 vblanks -> 1 generated, flip rate 1 (pacing_math.h); Below 40 fps 30→90
+         * (/data/ps5-fg-adapt90) keeps 2 generated: 90 images a second, held 1, 1, 2 */
         const uint32_t g = pm_gens_for(g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0, floor_vb,
-                                       sw_on("/data/ps5-fg-uneven"));
+                                       sw_on("/data/ps5-fg-uneven") || sw_on("/data/ps5-fg-adapt90"));
         if (g < want)
             want = g;
     }

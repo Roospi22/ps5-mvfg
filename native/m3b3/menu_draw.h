@@ -72,6 +72,7 @@ enum
     IT_UPSCALER, /* upscaling: the upscaler the game uses (MD_UPS_*) */
     IT_ANTILAG,  /* tuning: Anti-Lag 2-style pre-input pacer (/data/ps5-fg-antilag) */
     IT_LIGHTGFX, /* game patches: lighter shadows and volumetrics (LGFX_*; last, so menu_preview's digits keep their places) */
+    IT_ADAPT,    /* tuning: Below 40 fps - the adaptive base fallback (30 + 1 even, or 30 + 2 with /data/ps5-fg-adapt90, when the game cannot hold 40; /data/ps5-fg-noadapt: off) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -215,6 +216,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
     {"☀", "Lighter shadows", 3, {"AUTO", "ON", "OFF"},
      "Simpler shadows & fog: GPU time for frame generation.\nAUTO: on for a base PS5, off on a Pro. Next launch."},
+    {"◷", "Below 40 fps", 3, {"30→60", "30→90", "STAY 40→120"},
+     "If the game can't hold 40, 40→120 judders. Until it can:\n30→60 even; 30→90 more frames, a bit uneven. At once."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -352,6 +355,8 @@ static void md_build_pages(const md_state &s)
     if (gen == GEN_LSFG && s.hdr)
         tuning[n++] = IT_LSFGHDR;
     tuning[n++] = IT_ANTILAG;
+    if (n < MD_MAX_ITEMS - 1) /* LSFG in HDR fills the page: the switch alone there */
+        tuning[n++] = IT_ADAPT;
     tuning[n++] = IT_SAVE;
     md_page_set(0, MAIN, (int)(sizeof(MAIN) / sizeof(MAIN[0])), s);
     md_page_set(1, tuning, n, s);
