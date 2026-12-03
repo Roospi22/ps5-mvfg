@@ -1315,24 +1315,26 @@ static void me_rewrite(uint32_t *buf, uint32_t n, uint64_t seq, const char *what
     }
     if (!g_me_fence)
         return;
+    /* the count expected: the barriers in the block, before the rewrite (PFP or ME). Not the dispatches: a dispatch
+     * recorded without its barrier (FSR3's batched passes, a paired MOTION pass) has none, and those blocks were
+     * logged as mismatches though every barrier in them was rewritten. */
+    const uint32_t want = mb_count_barriers(buf, n, g_me_fence);
     const uint32_t hits = mb_me_barriers(buf, n, g_me_fence);
-    /* the count expected: one barrier per dispatch while the driver's compute barrier is on, none while it is off */
     const int32_t disp = mb_count_dispatches(buf, n);
-    const int32_t want = ps5vk_debug_compute_barrier(g_vkdevice) ? disp : 0;
     g_me_rewrites += hits;
     g_me_blocks++;
     g_me_last = hits;
     g_me_last_disp = disp;
-    const bool differs = want < 0 || (uint32_t)want != hits;
+    const bool differs = want != hits;
     if (differs)
         g_me_mismatches++;
     if (g_me_logged == 0 || (differs && g_me_logged < 9))
     {
         g_me_logged++;
         flog("/data/ps5-framegen-logs/ps5-worker.txt",
-             "me barriers: %s block %llu: %u barriers on the ME wait (poll 4), %d dispatches%s\n", what,
-             (unsigned long long)seq, hits, (int)disp,
-             !differs ? "" : want < 0 ? " - the packet walk failed (count not checked)" : " - NOT the count expected");
+             "me barriers: %s block %llu: %u of %u barriers on the ME wait (poll 4), %d dispatches%s\n", what,
+             (unsigned long long)seq, hits, want, (int)disp,
+             !differs ? "" : " - NOT every barrier rewritten (a wait of another shape)");
     }
 }
 #if G6_MVFG

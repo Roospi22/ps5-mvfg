@@ -177,7 +177,9 @@ static void dispatch_walk(void)
     }
     blk[n++] = 0xffff1000u; /* the one-word NOP */
     CHECK(mb_count_dispatches(blk, n) == 31, "dispatches %d", (int)mb_count_dispatches(blk, n));
+    CHECK(mb_count_barriers(blk, n, FENCE) == 31, "barriers before the rewrite %u", mb_count_barriers(blk, n, FENCE));
     CHECK(mb_me_barriers(blk, n, FENCE) == 31, "a block's 31 barriers");
+    CHECK(mb_count_barriers(blk, n, FENCE) == 31, "barriers after the rewrite (ME) %u", mb_count_barriers(blk, n, FENCE));
     CHECK(mb_count_dispatches(blk, n) == 31, "the walk after the rewrite");
     blk[n++] = 0x00001234u; /* a type 0 header: the walk gives up */
     CHECK(mb_count_dispatches(blk, n) == -1, "type 0 not refused");
@@ -185,11 +187,36 @@ static void dispatch_walk(void)
     CHECK(mb_count_dispatches(blk, n) == -1, "overrun not refused");
 }
 
+/* dispatches recorded without their barrier (FSR3's batched passes): fewer barriers than dispatches, all rewritten */
+static void batched(void)
+{
+    uint32_t blk[2048];
+    uint32_t n = 0;
+    for (int d = 0; d < 20; d++)
+    {
+        blk[n++] = 0xc0031502u;
+        blk[n++] = 8;
+        blk[n++] = 8;
+        blk[n++] = 1;
+        blk[n++] = 0x80000000u; /* a type 2 filler (DISPATCH_DIRECT's count is 3: 4 payload words with it) */
+        if (d % 4 == 3) /* every fourth dispatch ends the batch with its barrier */
+        {
+            ps5vk_encode_gpu_barrier(blk + n, FENCE, (uint32_t)d + 1, 0x40, false);
+            n += PS5VK_GPU_BARRIER_WORDS;
+        }
+    }
+    CHECK(mb_count_dispatches(blk, n) == 20, "batched: dispatches %d", (int)mb_count_dispatches(blk, n));
+    CHECK(mb_count_barriers(blk, n, FENCE) == 5, "batched: barriers %u", mb_count_barriers(blk, n, FENCE));
+    CHECK(mb_me_barriers(blk, n, FENCE) == 5, "batched: rewritten");
+    CHECK(mb_count_barriers(blk, n, 0x1234000ull) == 0, "batched: another fence");
+}
+
 int main(void)
 {
     random_blocks();
     near_misses();
     dispatch_walk();
+    batched();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

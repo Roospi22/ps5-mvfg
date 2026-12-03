@@ -49,8 +49,29 @@ static inline uint32_t mb_me_barriers(uint32_t *w, uint32_t n, uint64_t fence)
     return hits;
 }
 
+/* the barriers in a block, whichever engine they wait on: the RELEASE_MEM at the device's fence followed by a WAIT_REG_MEM64
+ * header. The count the rewrite should match - a dispatch recorded without its barrier (FSR3's batched passes, the
+ * driver's compute barrier switched off around one dispatch) has none to rewrite, so the dispatches are not it. A
+ * barrier counted here that mb_me_barriers did not rewrite is one whose wait is not the shape it expects. */
+static inline uint32_t mb_count_barriers(const uint32_t *w, uint32_t n, uint64_t fence)
+{
+    const uint32_t lo = (uint32_t)fence, hi = (uint32_t)(fence >> 32);
+    uint32_t c = 0;
+    if (!w || !fence)
+        return 0;
+    for (uint32_t i = 0; i + MB_WORDS <= n; i++)
+    {
+        if (w[i] != MB_RELEASE_HEADER || w[i + 1] != MB_RELEASE_EVENT || w[i + 2] != MB_RELEASE_DATA || w[i + 3] != lo ||
+            w[i + 4] != hi || w[i + 8] != MB_WAIT_HEADER)
+            continue;
+        c++;
+        i += MB_WORDS - 1;
+    }
+    return c;
+}
+
 /* the dispatches in a block, by a walk over its PM4 packets (type 3: count + 2 words, type 2: one word): the count the
- * barriers should match. -1 when the walk meets anything else (a type 0 / 1 header, a packet past the end). */
+ * barriers matched before 2026-12-03 (logged for reference). -1 when the walk meets anything else (a type 0 / 1 header, a packet past the end). */
 static inline int32_t mb_count_dispatches(const uint32_t *w, uint32_t n)
 {
     int32_t d = 0;
