@@ -87,6 +87,9 @@ static uint64_t g_adapt_changes = 0;
  * to seeing marker k (the chain done), when the present thread waited for both */
 static volatile uint64_t g_chain_ns = 0, g_chain_n = 0, g_chain_max_ns = 0;
 static uint64_t g_label_waits = 0; /* wait_label calls (g_label_wait_ns is their total) */
+/* from the present thread seeing a chain's marker to its first flip submitted (the CPU copy of the first image) */
+static uint64_t g_marker_seen_tsc = 0; /* the present thread's: set when the job's marker was reached */
+static uint64_t g_first_flip_ns = 0, g_first_flips = 0, g_first_flip_max_ns = 0;
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
@@ -146,6 +149,13 @@ static void ring_user_set(const void *img, uint64_t seq)
 static uint64_t g_miss_slot_waits = 0, g_miss_slot_ns = 0, g_miss_slot_timeouts = 0;
 /* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
 static volatile bool g_me_wait_on = true;
+static uint64_t g_me_fence = 0; /* the device's gpu_fence: the address every barrier writes and waits on */
+static uint64_t g_me_rewrites = 0, g_me_blocks = 0, g_me_mismatches = 0;
+static uint32_t g_me_last = 0;      /* the last block's rewrites */
+static int32_t g_me_last_disp = -2; /* and its dispatches (-1: the walk failed) */
+/* sceAgcCbNop gave no space (NULL): a miss for that block; only 8 in a row turn inlining off (one used to, for the
+ * session: every frame real-only from then on) */
+static uint64_t g_nop_nulls = 0;
 static int64_t g_pending_max = 0;
 /* the gate */
 static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submitted (or that has none) */
@@ -1155,29 +1165,42 @@ static void label_counters_append(void)
     antilag_counters_append();
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "pipeline: present thread %s jobs %llu torn_skips %llu ring_waits %llu (%llu ms) queue_max %llu direct %llu "
-         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu\n",
+         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu | out_timeouts %llu ring_timeouts %llu "
+         "forfeit %s skips %llu | chain_ms avg %.2f max %.2f (n %llu) first_flip_ms avg %.2f max %.2f | missed-block "
+         "slot %s waits %llu (%llu ms, timeouts %llu) | real_flip_fails %llu nop_nulls %llu ring_reuse_waits %llu\n",
          g_present_thread_ok ? "on" : "OFF", (unsigned long long)g_present_jobs, (unsigned long long)g_torn_skips,
          (unsigned long long)g_ring_waits, (unsigned long long)(g_ring_wait_ns / 1000000ull),
          (unsigned long long)g_queue_max, (unsigned long long)g_direct_frames,
          (unsigned long long)(g_present_last_ns / 1000), (unsigned long long)g_copies,
-         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull));
+         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull),
+         (unsigned long long)g_out_timeouts, (unsigned long long)g_ring_timeouts, g_forfeit_on ? "on" : "OFF",
+         (unsigned long long)g_forfeit_skips,
+         g_chain_n ? (double)g_chain_ns / (double)g_chain_n / 1e6 : 0.0, (double)g_chain_max_ns / 1e6,
+         (unsigned long long)g_chain_n, g_first_flips ? (double)g_first_flip_ns / (double)g_first_flips / 1e6 : 0.0,
+         (double)g_first_flip_max_ns / 1e6, g_miss_slot_on ? "on" : "OFF", (unsigned long long)g_miss_slot_waits,
+         (unsigned long long)(g_miss_slot_ns / 1000000ull), (unsigned long long)g_miss_slot_timeouts,
+         (unsigned long long)g_real_flip_fails, (unsigned long long)g_nop_nulls, (unsigned long long)g_ring_reuse_waits);
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "barriers: %s rewrites %llu blocks %llu (last block %u of %d dispatches) mismatches %llu\n",
+         !g_me_wait_on ? "PFP (/data/ps5-fg-pfpwait)" : g_me_fence ? "ME poll 4" : "ME (no fence yet)",
+         (unsigned long long)g_me_rewrites, (unsigned long long)g_me_blocks, g_me_last, (int)g_me_last_disp,
+         (unsigned long long)g_me_mismatches);
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu | 30->60 at 120 Hz %s "
-         "(changes %llu, flip rate rc 0x%08x)\n"
-         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
-         "guard_timeouts %llu flip_retries %llu vo_flips %llu drain_runs %llu%s | flip_rate %d rate_hook %s game_rate_calls %llu "
-         "held %llu last_wish %d | adaptive %s floor_vb %u changes %llu\n"
-         "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
-         "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
-         "fallbacks %llu label_now %u\n",
+         "(changes %llu, flip rate rc 0x%08x)\n",
          (unsigned)g_gens, (unsigned long long)(g_vblank_ticks * 1000000ull / (g_tsc_hz ? g_tsc_hz : 1)),
          (unsigned long long)g_period_ticks, (unsigned)g_refresh_rc, (int)g_game_flip_rate,
          (unsigned long long)g_gen_made[0], (unsigned long long)g_gen_made[1], (unsigned long long)g_gen_made[2],
          g_gens < 2 ? "n/a" : (g_gate_on ? "on" : "off (cooling down)"), (unsigned long long)g_gate_waits,
          (unsigned long long)(g_gate_wait_ns / 1000000ull), (unsigned long long)g_gate_timeouts,
          (unsigned long long)g_gate_rearms, (unsigned long long)g_gens_changes, g_hold2 ? "ON" : "off",
-         (unsigned long long)g_hold2_changes, (unsigned)g_rate_rc,
+         (unsigned long long)g_hold2_changes, (unsigned)g_rate_rc);
+    /* (three lines, three writes: one flog formats at most 1023 bytes) */
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
+         "guard_timeouts %llu flip_retries %llu vo_flips %llu drain_runs %llu%s | flip_rate %d rate_hook %s game_rate_calls %llu "
+         "held %llu last_wish %d | adaptive %s floor_vb %u changes %llu\n",
          (unsigned long long)g_tsc_hz, (long long)(g_handle >= 0 ? vo_pending((int32_t)g_handle) : -9),
          (long long)g_pending_max, (unsigned long long)g_bp_waits, (unsigned long long)(g_bp_wait_ns / 1000000ull),
          (unsigned long long)g_guard_waits, (unsigned long long)g_guard_timeouts, (unsigned long long)g_flip_retries,
@@ -1186,7 +1209,11 @@ static void label_counters_append(void)
          !g_orig_setfliprate ? "not_installed" : g_rate_hook_off ? "off" : "on",
          (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
          g_adapt_off ? "off" : g_adapt.on ? "FLOOR" : "watching", (unsigned)g_adapt_floor,
-         (unsigned long long)g_adapt_changes,
+         (unsigned long long)g_adapt_changes);
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
+         "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
+         "fallbacks %llu label_now %u\n",
          g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
          (unsigned long long)g_arms, (unsigned long long)g_pauses, (unsigned long long)g_real_fallback_flips,
          g_vkdevice ? ps5vk_debug_compute_barrier(g_vkdevice) : 9u, (unsigned long long)g_flip_seq,
@@ -1274,10 +1301,6 @@ extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, u
 extern "C" void ps5vk_debug_gpu_barrier(VkDevice device, uint64_t *fence, uint32_t *last_value, uint32_t *rescues,
                                         bool *enabled);
 static bool g_me_fence_read = false;
-static uint64_t g_me_fence = 0; /* the device's gpu_fence: the address every barrier writes and waits on */
-static uint64_t g_me_rewrites = 0, g_me_blocks = 0, g_me_mismatches = 0;
-static uint32_t g_me_last = 0;      /* the last block's rewrites */
-static int32_t g_me_last_disp = -2; /* and its dispatches (-1: the walk failed) */
 static uint32_t g_me_logged = 0;
 static void me_rewrite(uint32_t *buf, uint32_t n, uint64_t seq, const char *what)
 {
@@ -1392,10 +1415,7 @@ static volatile uint32_t *g_chain_marker = nullptr; /* GPU-written: the last cha
 static uint64_t g_inline_calls = 0, g_inline_misses = 0, g_inline_bad = 0, g_build_fails = 0, g_inline_words = 0;
 static uint64_t g_marker_timeouts = 0, g_marker_wait_ns = 0;
 static int64_t g_nop_delta = 0; /* what sceAgcCbNop moved the write pointer by, the first time */
-/* sceAgcCbNop gave no space (NULL): a miss for that block; only 8 in a row turn inlining off (one used to, for the
- * session: every frame real-only from then on) */
-static uint64_t g_nop_nulls = 0;
-static uint32_t g_nop_null_run = 0;
+static uint32_t g_nop_null_run = 0; /* sceAgcCbNop NULLs in a row (g_nop_nulls) */
 
 static void raise_copy_flag(uint64_t seq)
 {
@@ -1554,6 +1574,19 @@ static void capture_image(const void *image, uint64_t seq, const char *kind, uin
     g_capture_index++;
 }
 
+/* the job's first flip went to VideoOut: the time since its marker was seen (chained jobs only) */
+static void first_flip_done(void)
+{
+    if (!g_marker_seen_tsc)
+        return;
+    const uint64_t d = TSC_NS(g_marker_seen_tsc, tsc());
+    g_marker_seen_tsc = 0;
+    g_first_flip_ns += d;
+    g_first_flips++;
+    if (d > g_first_flip_max_ns)
+        g_first_flip_max_ns = d;
+}
+
 static void present_now(const present_job &j)
 {
     const uint64_t t0 = tsc();
@@ -1586,6 +1619,7 @@ static void present_now(const present_job &j)
         g_submitted++;
         if (show_flip(h, b, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
         {
+            first_flip_done();
             g_submit_ok++;
             shown++;
         }
@@ -1607,7 +1641,8 @@ static void present_now(const present_job &j)
     {
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
-        (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
+        if (show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc))
+            first_flip_done();
         if (capture)
         {
             if (j.gens >= 1 && (int)j.gens + 2 <= g_cap_n && g_cap_have == 1 + (int)j.gens && j.seq == g_cap_seq0 + 1)
@@ -1782,6 +1817,8 @@ static void present_frame_job(const frame_job &j)
                 }
                 usleep(100);
             }
+            if (reached)
+                g_marker_seen_tsc = tsc();
             if (reached && t_lab)
             {
                 const uint64_t c = TSC_NS(t_lab, tsc());
