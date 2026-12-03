@@ -112,7 +112,11 @@ layout(std430, set = 0, binding = 3) buffer Tags { uint tag[TAGS]; } tags;
  * sky), so they take the same path as main's no-motion pixels (out of the frame: the nearer real frame) and no NaN
  * reaches the dilation or the pyramid; counted in tags.tag[9]. Finite vectors stay as the game wrote them, as on main:
  * the ones longer than the render is wide (the sky's marker among them) are only counted, in tags.tag[11] (shared with
- * FSR3's motion prep: one generator runs at a time). The tag map is in mvfg.inc, next to g_fg_tags. */
+ * FSR3's motion prep: one generator runs at a time). The tag map is in mvfg.inc, next to g_fg_tags.
+ * 2026-12-03 (G3): a finite component beyond 65000 is replaced too - packHalf2x16 makes anything past 65504 an
+ * infinity, which later turns NaN (fract(+-Inf)); and the depth (reversed-Z, metres = 0.05 / d: 0 the sky, 1 the near
+ * plane) is kept in [0, 1], NaN / Inf as the sky's 0 - an infinite depth's bits were the largest key of pass 2's
+ * atomicMax. Both counted with the replaced vectors (tags.tag[9]). */
 const vec2 NO_MOTION = vec2(-10000.0);
 shared uint s_bad, s_long;
 bool bad_float(float x) { return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u; } // NaN or Inf
@@ -145,14 +149,17 @@ void main()
     if (o.x < pc.rw && o.y < pc.rh)
     {
         vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
-        if (bad_float(mv.x) || bad_float(mv.y))
+        if (bad_float(mv.x) || bad_float(mv.y) || abs(mv.x) > 65000.0 || abs(mv.y) > 65000.0)
         {
             mv = NO_MOTION;
             atomicAdd(s_bad, 1u);
         }
         else if (dot(mv, mv) > float(pc.rw) * float(pc.rw))
             atomicAdd(s_long, 1u);
-        const float d = texelFetch(depth_tex, ivec2(o), 0).x;
+        const float d0 = texelFetch(depth_tex, ivec2(o), 0).x;
+        const float d = bad_float(d0) ? 0.0 : clamp(d0, 0.0, 1.0);
+        if (d != d0)
+            atomicAdd(s_bad, 1u);
         const uint slot = slot_of(pc.seq + 1u);
         snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
         if (o.x == 0u && o.y == 0u)
