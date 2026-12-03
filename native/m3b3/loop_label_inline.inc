@@ -84,6 +84,11 @@ static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc du
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
 static uint64_t g_flip_retries = 0;
+/* PR #153's drain (s_over_run): with 1 generated frame, VideoOut holding >= 2 of our flips at 2 hooks in a row means a
+ * frame queued behind the screen (after a menu closed: +16.7 ms of input lag for the rest of the session, base PS5
+ * 13.42 HDR: guard_waits 54 % of frames -> 0). The hook then waits until it holds <= 1. /data/ps5-fg-nodrain: off */
+static volatile bool g_drain_off = false;
+static uint64_t g_drain_runs = 0; /* hooks whose back-pressure limit was lowered to 1 */
 static int64_t g_pending_max = 0;
 /* the gate */
 static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submitted (or that has none) */
@@ -757,6 +762,14 @@ static void poll_live_switches(void)
         }
     }
     {
+        const bool off = sw_on("/data/ps5-fg-nodrain");
+        if (off != g_drain_off)
+        {
+            g_drain_off = off;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: queued-flip drain (1 generated) %s\n", off ? "OFF" : "on");
+        }
+    }
+    {
         /* the flip-rate hook's A/B (lsfg_test.cpp, setfliprate_hook): forward the game's calls, our rate every frame */
         const bool off = sw_on("/data/ps5-fg-noratehook");
         if (off != g_rate_hook_off)
@@ -838,7 +851,7 @@ static void label_counters_append(void)
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu\n"
          "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
-         "guard_timeouts %llu flip_retries %llu vo_flips %llu | flip_rate %d rate_hook %s game_rate_calls %llu "
+         "guard_timeouts %llu flip_retries %llu vo_flips %llu drain_runs %llu%s | flip_rate %d rate_hook %s game_rate_calls %llu "
          "held %llu last_wish %d | adaptive %s floor_vb %u changes %llu\n"
          "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
          "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
@@ -852,7 +865,8 @@ static void label_counters_append(void)
          (unsigned long long)g_tsc_hz, (long long)(g_handle >= 0 ? vo_pending((int32_t)g_handle) : -9),
          (long long)g_pending_max, (unsigned long long)g_bp_waits, (unsigned long long)(g_bp_wait_ns / 1000000ull),
          (unsigned long long)g_guard_waits, (unsigned long long)g_guard_timeouts, (unsigned long long)g_flip_retries,
-         (unsigned long long)g_vo_flips, (int)g_out_rate,
+         (unsigned long long)g_vo_flips, (unsigned long long)g_drain_runs, g_drain_off ? " (drain OFF)" : "",
+         (int)g_out_rate,
          !g_orig_setfliprate ? "not_installed" : g_rate_hook_off ? "off" : "on",
          (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
          g_adapt_off ? "off" : g_adapt.on ? "FLOOR" : "watching", (unsigned)g_adapt_floor,
@@ -1790,11 +1804,25 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         else
             g_last_flip_tsc = now;
 
-        /* back-pressure from the display: while VideoOut still holds more than one frame's flips */
+        /* back-pressure from the display: while VideoOut still holds more than one frame's flips.
+         * At 60 Hz 2x (g_gens == 1), if pending stays >= 2 for 2+ consecutive flips (e.g. after menu close),
+         * drain back to <= 1 so take_buffer() stops hitting guard_waits (+16.7 ms latency) on every frame.
+         * (PR #153. With 1 generated at 120 Hz and flip rate 1 the flips are 2 vblanks each: the same timing.) */
         {
-            const int64_t limit = (int64_t)g_gens + 1;
+            static int s_over_run = 0;
+            int64_t limit = (int64_t)g_gens + 1;
             const uint64_t w0 = tsc();
             int64_t p = vo_pending((int32_t)b);
+            if (g_gens == 1 && p >= 2 && !g_drain_off)
+            {
+                if (++s_over_run >= 2)
+                {
+                    limit = 1;
+                    g_drain_runs++;
+                }
+            }
+            else
+                s_over_run = 0;
             int spins = 0;
             while (p > limit && spins < 200)
             {
@@ -1806,6 +1834,8 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             {
                 g_bp_waits++;
                 g_bp_wait_ns += TSC_NS(w0, tsc());
+                if (p <= 1)
+                    s_over_run = 0;
             }
         }
         /* the gate: this frame's DCB goes to the GPU when we return, so hold it until the previous frame's
