@@ -104,6 +104,10 @@ static volatile bool g_forfeit_on = true;
 static uint64_t g_out_timeouts = 0;   /* step 3's 30 ms wait for the present thread ran out */
 static uint64_t g_ring_timeouts = 0;  /* step 2's 500 ms wait (the ring image) ran out */
 static uint64_t g_forfeit_skips = 0;  /* generated images not copied: forfeited before their copy */
+/* a block the hook of k+1 passed by (it was ready too late): its real frame k is shown when frame k+1 is rendered -
+ * where it would have been - not at once (~60 ms hold then a jump). /data/ps5-fg-missnow (live): at once, as before */
+static volatile bool g_miss_slot_on = true;
+static uint64_t g_miss_slot_waits = 0, g_miss_slot_ns = 0, g_miss_slot_timeouts = 0;
 /* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
 static volatile bool g_me_wait_on = true;
 static int64_t g_pending_max = 0;
@@ -840,6 +844,15 @@ static void poll_live_switches(void)
         }
     }
     {
+        const bool on = !sw_on("/data/ps5-fg-missnow");
+        if (on != g_miss_slot_on)
+        {
+            g_miss_slot_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: a missed block's real frame shown %s\n",
+                 on ? "at its slot (after the next frame's label, at most one period)" : "at once (/data/ps5-fg-missnow)");
+        }
+    }
+    {
         const bool on = !sw_on("/data/ps5-fg-noforfeit");
         if (on != g_forfeit_on)
         {
@@ -1466,6 +1479,7 @@ static void present_frame_job(const frame_job &j)
 {
     uint32_t gens = 0;
     bool chain_ran = false; /* its marker was reached: everything in the block ran */
+    bool passed_by = false; /* the hook of seq+1 has run without taking the block */
     if (j.chained)
     {
         chain_slot &s = g_slots[j.seq % 3];
@@ -1486,6 +1500,7 @@ static void present_frame_job(const frame_job &j)
                 if (__atomic_compare_exchange_n(&s.state, &ready, SLOT_MISSED, false, __ATOMIC_ACQ_REL,
                                                 __ATOMIC_ACQUIRE))
                 {
+                    passed_by = true;
                     g_late_blocks++;
                     EV("%llu ms: block %llu was ready after the hook had passed: shown real-only, no wait\n",
                        (unsigned long long)ev_ms(), (unsigned long long)j.seq);
@@ -1555,6 +1570,31 @@ static void present_frame_job(const frame_job &j)
 #if G6_MVFG
     mvfg_after_chain(j.seq, chain_ran); /* phase 2: the UI masks' self-check */
 #endif
+    /* 2026-12-03 (base PS5): a block missed because it was ready after the hook of seq+1 had passed. Shown at once, real
+     * seq-1 got one vblank and real seq ~3-4, then block seq+1 failed its tag and showed real seq+1 twice: a ~60 ms
+     * hold and a jump about every 4 s on a base PS5 (0.87 % of frames). Its normal moment is after frame seq+1 has
+     * rendered (then its chain): wait for that label, at most one period, then show it - one 30 fps frame instead. */
+    if (passed_by && g_miss_slot_on && g_label)
+    {
+        const uint64_t w0 = tsc(), lim = TSC_NS(0, g_period_ticks);
+        bool seen = false;
+        for (;;)
+        {
+            ps5vk_flush_cpu_cache((const void *)g_label, 4);
+            if ((int32_t)(*g_label - (uint32_t)(j.seq + 1)) >= 0)
+            {
+                seen = true;
+                break;
+            }
+            if (TSC_NS(w0, tsc()) > lim)
+                break;
+            usleep(200);
+        }
+        g_miss_slot_waits++;
+        g_miss_slot_ns += TSC_NS(w0, tsc());
+        if (!seen)
+            g_miss_slot_timeouts++;
+    }
 #if G6_MVFG
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
     present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame, use_post});
