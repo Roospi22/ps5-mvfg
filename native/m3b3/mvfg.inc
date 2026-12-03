@@ -1335,14 +1335,31 @@ static void mvfg_poll(void)
             g_fg_veto_votes = 0, g_fg_veto_clash = false;
             /* three polls in a row must agree before it changes (a black or a white screen says nothing). Until the
              * detector says something definite, generation stays in copy mode - a guess here writes garbage into our
-             * display buffers and the game keeps presenting them. */
+             * display buffers and the game keeps presenting them.
+             * 2026-12-03 (PR #108's finding): "voted" only once the answer agrees with g_fg_hdr - the value the resolve
+             * uses - or the three-poll change lands. Set on the first definite poll, it ended copy mode while g_fg_hdr
+             * still held the start's 8-bit until the third agreeing poll: ~1 s of 10-bit buffers resolved as 8-bit
+             * (green, garbled frames) at every HDR start. An SDR start still votes on its first poll. */
             const int d = mvfg_detect_hdr();
-            if (d >= 0)
-                g_fg_hdr_voted = true;
             if (d < 0 || (d == 1) == g_fg_hdr)
+            {
                 g_fg_hdr_votes = 0;
+                if (d >= 0 && !g_fg_hdr_voted)
+                {
+                    g_fg_hdr_voted = true;
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: mvfg display format settled: %s (first answer)\n",
+                         g_fg_hdr ? "10-bit" : "8-bit");
+                }
+            }
             else if (++g_fg_hdr_votes >= 3)
+            {
                 hdr = d == 1, g_fg_hdr_votes = 0;
+                if (!g_fg_hdr_voted)
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                         "live: mvfg display format settled: %s (3 polls agreed; copy mode until now)\n",
+                         hdr ? "10-bit" : "8-bit");
+                g_fg_hdr_voted = true;
+            }
         }
         if (hdr != g_fg_hdr)
         {
