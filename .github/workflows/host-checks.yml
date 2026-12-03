@@ -35,3 +35,16 @@ jobs:
 
       - name: Code area layout host test
         run: bash native/one/tests/run_cave_layout_test.sh
+
+      # base PS5 pacing, latency and reliability (2026-12-03): the pieces of the inline loop that run without a GPU
+      - name: Pacing arithmetic host test
+        run: bash native/m3b3/tests/run_pacing_test.sh
+
+      - name: ME barrier rewrite host test
+        run: bash native/m3b3/tests/run_me_barrier_test.sh
+
+      - name: Event trace ring host test
+        run: bash native/m3b3/tests/run_ev_ring_test.sh
+
+      - name: Output-set forfeit host test
+        run: bash native/m3b3/tests/run_present_guard_test.sh

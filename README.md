@@ -44,6 +44,34 @@ a real frame, where v0.7 ran five. LSFG and 10-bit buffers sharpen every shown f
 - `third_party/lsfg-vk/` - the Lossless Scaling frame-gen backend (GPL-3.0, third-party: lsfg-vk + Eden Emulator Project).
 - `tester-package/` - the readme and scripts for testers (the payloads themselves are built, not stored).
 
+## Base PS5 pacing and latency (V0.9 BASE)
+
+A base PS5 has the least GPU room for 40 -> 120 and the least slack for late frames. V0.9 BASE changes how frames are
+paced and shown there; each change that touches the GPU or the display path has a live opt-out switch (read twice a
+second, no relaunch) and a log line. Counters go to `ps5-lsfg-run.txt`
+(`/data/ps5-framegen-logs/`, rewritten while it runs and at a pause or stop), live lines to `ps5-worker.txt`, the
+event trace to `ps5-fg-events.txt`.
+
+| Behaviour | Opt-out / switch | What to look for |
+|---|---|---|
+| **An even cadence.** The generated frames per real frame divide the vblanks a game frame takes (30 fps at 120 Hz: 1 generated, every image held 2 vblanks, not 1, 1, 2), with the VideoOut flip rate set to match. Mode 30 -> 60 on a 120 Hz output holds this already (#168); this extends it to every case where the split is even (a stock 30 in another mode, `/data/ps5-fg-x2`, the adaptive floor). | `/data/ps5-fg-uneven` (the old choice, for an A/B) | `refresh: ... flip rate N`, `live: A -> B generated per real frame (... flip rate N)` |
+| **The game's SetFlipRate held** while frame generation runs (its GOT slot, next to SetFlip's, only when the slot still holds the system's own function), so VideoOut's rate is set once when it changes, not every frame. | `/data/ps5-fg-noratehook` | `flip rate hook: installed`, `VideoOut flip rate N (was M; the game asked ...)` in `ps5-fg-events.txt`; `flip_rate`, `rate_hook`, `game_rate_calls` in the run file |
+| **Adaptive base fallback.** While the GPU cannot hold the frame rate at 120 Hz (the game's frames come later than 1.15 x their period on average, or 20 % later than 1.25 x), a 4-vblank floor gives an even 30 fps base; it lifts after 10 s with label wait + chain under 0.7 x the period (the hold doubles, up to 320 s, if it comes back within 30 s). Only with the game's frame step patched, at 100 Hz or more. | `/data/ps5-fg-noadapt` | `adaptive: ... floor of 4 vblanks ON` / `floor OFF`; `adaptive`, `floor_vb`, `changes` in the run file |
+| **A queued flip drained** with 1 generated frame (PR #153's `s_over_run`): the frame after a late one is not held behind it. With FSR3 always (#153 as merged); MOTION and LSFG too. | `/data/ps5-fg-nodrain` (MOTION / LSFG only) | `drain_runs` |
+| **Barriers on the ME.** Each of our blocks' dispatch barriers waits on the micro engine with poll 4, not the prefetch parser with poll 64 (about 55 us a barrier on a base PS5, 0.56 us on the ME). Only the driver's own barrier pattern on its own fence is rewritten. | `/data/ps5-fg-pfpwait` | `barriers: ME poll 4 rewrites N blocks N ... mismatches 0` |
+| **The event trace off the frame threads.** Lines are formatted into a lock-free ring at the event and written by the housekeeping thread; a full ring drops and counts. | - | `events N (queued N dropped N)` |
+| **Never a torn generated frame.** A job whose output wait ran out (30 ms) is forfeited before the next chain may start; the present thread skips it, or drops a copy that raced it. | `/data/ps5-fg-noforfeit` | `out_timeouts`, `forfeit on skips N` |
+| **A missed block's real frame at its slot**, after the next frame's label (bounded by one period), not at once. | `/data/ps5-fg-missnow` | `missed-block slot on waits N` |
+| **Ring reuse after a reset** waits on the frame that really held the image. | `/data/ps5-fg-noringtrack` | `ring_reuse_waits` |
+| **Error paths:** the submit gate is off in the inline loop (a set switch is logged as ignored); a NULL from `sceAgcCbNop` counts as a miss (8 in a row turn inlining off); a failed real flip pauses frame generation, 3 in 10 s stop it. | - | `live: gate ...`, `nop_nulls`, `real_flip_fails` |
+| **Timing:** chain time and the first flip after the marker. | - | `chain_ms avg / max`, `first_flip_ms avg / max` |
+| **MOTION in HDR:** copy mode lasts until the display-format vote has landed (PR #108's finding). | - | `live: mvfg display format settled: ...` |
+| **Lighter shadows and volumetrics** (a game patch, below): GPU time back for frame generation. On by itself on a base PS5. | `/data/ps5-fg-patch-lightgfx-off` (menu: Game patches > Lighter shadows OFF) | `game patches: base PS5: "Lighter shadows ..." on by default`, `(3 sites): applied` |
+| **Closing the game:** the injectors treat an exiting or zombie game as gone and never touch its memory again; the auto-launcher arms the next session only after 10 s in a row without the game. | - | `the game (pid N) is closing (...)`, `cycle N: no game for 10 s in a row` |
+
+Host tests for the new pieces (no console needed): `native/m3b3/tests/run_pacing_test.sh`, `run_me_barrier_test.sh`,
+`run_ev_ring_test.sh`, `run_present_guard_test.sh`.
+
 ## What is tied to the game
 
 Built and tested against one title so far (PPSA38500). Moving to another game means finding these again:
@@ -216,8 +244,9 @@ with the non-PSSR upscaler. Base PS5 only so far (13.60); untested on a PS5 Pro.
 **MOTION and FSR3 at the render size** (always on): each frame they take the render size from the game's motion
 texture (2560x1440, 1920x1080 or 1280x720; the motion scale to 4K becomes 1.5, 2 or 3), and after a change they show
 real frames until their history holds the new size only. Motion vectors that are NaN or infinite are replaced by the
-game's own no-motion value (-10000, -10000, what it writes for the sky); every other vector is used as the game wrote
-it. `ps5-worker.txt` logs per 300 frames how many were replaced and how many finite ones were longer than the render
+game's own no-motion value (-10000, -10000, what it writes for the sky); since V0.9 BASE MOTION also replaces a
+component beyond 65000 (it would overflow the half floats it is stored in), and keeps the depth in [0, 1] (NaN or
+infinite depth counts as the sky); every other vector is used as the game wrote it. `ps5-worker.txt` logs per 300 frames how many were replaced and how many finite ones were longer than the render
 is wide (`mvfg: motion vectors ...`, `fsr3: ...`). LSFG uses no motion vectors.
 
 **Stats overlay** (the menu's **Game patches** > **Overlay**): small text in the top-left corner - real and total fps (our
@@ -228,7 +257,9 @@ game process may not call them. No GPU-usage reading is exposed, so the GPU cloc
 **Game patches without the PS Patch System** (the menu's Mode row and **Game patches** page): frame rate (Mode:
 UNLOCKED / 40 LOCK / FULL), 120 Hz output (Mode), the launch render resolution (`/data/ps5-fg-profile-balanced|fast|perf`:
 1260p / 1188p / 1116p instead of the game's 1440p, display buffers stay 4K), motion blur, the game's FPS counter, skip
-intro logos (ZiZc3's patch), dynamic weather (HSgod's `weather_fix` + 181-cycle fix, experimental: `/data/ps5-fg-patch-weather`), GPU
+intro logos (ZiZc3's patch), dynamic weather (HSgod's `weather_fix` + 181-cycle fix, experimental: `/data/ps5-fg-patch-weather`),
+lighter shadows and volumetrics (LPZ Framegen's: shadow map tier 1, volumetrics tier 0; the row's AUTO puts it on by
+itself on a base PS5 and leaves a Pro as it is, ON / OFF are `/data/ps5-fg-patch-lightgfx` / `-lightgfx-off`), GPU
 memory -1 GiB (no menu row: on by itself on a base PS5, and on a Pro that keeps PSSR) and the close game fix
 (Eizovoid's patch: no hang / CE-108255-1 closing after a save; on by default since v0.7, `/data/ps5-fg-patch-closefix-off`
 turns it off). The payload applies
@@ -275,7 +306,8 @@ This project is built on its contributors' work. Thank you:
 - **[@dr00tb](https://github.com/dr00tb)**: mvfg HDR detection (#8), the reproducible local toolchain (#9), launch
   diagnostics (#10), probe labels (#11), the scrub check (#12), and the PSSR-check research (#7).
 - **[@artjsalina5](https://github.com/artjsalina5)**: the base PS5 11.40 results and docs (#6), and the base-PS5
-  firmware row, GPU memory -1 GiB patch and built-in FPS counter (ported from #15).
+  firmware row, GPU memory -1 GiB patch and built-in FPS counter (ported from #15); #108's finding that MOTION's HDR
+  copy mode must last until the display-format vote has landed.
 - **[@thenayr](https://github.com/thenayr)**: following the game's display buffers across re-registrations (#25),
   HUD boxes only while the minimap / compass is on screen (#27), and 13.60 without the backport (#26, in review).
 - **[@holdmysocks](https://github.com/holdmysocks)**: the runtime PSSR + fallback upscaler hooks (#73), behind the
@@ -298,11 +330,13 @@ This project is built on its contributors' work. Thank you:
   confirming packed HDR output on 13.60 (#34, in review).
 - **[@Lilpez](https://github.com/Lilpez)** ([LPZ Framegen](https://github.com/Lilpez/LPZ-Framegen), GPL-3.0): the
   motion-blur-off patch as applied there, the launch-time GPU-memory cut approach and its base PS5 13.60 results, the
-  Guard method behind the character guard, and ideas this project adopted (launcher, crash fallback, in-game menu).
+  Guard method behind the character guard, and ideas this project adopted (launcher, crash fallback, in-game menu);
+  for V0.9 BASE, the ideas of holding the game's SetFlipRate, the lighter shadows and volumetrics patch (its GFX_FIX
+  sites and values) and the closing-game guards.
 - **[@arctco](https://github.com/arctco)**: AMD FidelityFX FSR 3.1 frame generation with HUD protection for this game,
   and the HUD-safe RCAS sharpening and colour / contrast pass (#128); exact UI masks with automatic UI-layer discovery,
   LSFG head fix (SDR + HDR), Optical Flow fallback on aliased MVs, launch resolution profiles, HDR HUD fixes, and
-  Anti-Lag pre-input pacing (`antilag.inc`).
+  Anti-Lag pre-input pacing (`antilag.inc`); the queued-flip drain with one generated frame (`s_over_run`, #153).
 - **[@unsuns06](https://github.com/unsuns06)**: base PS5 on 5.50 and the vblank fit by vblank count (#100).
 - **[@iliyanpetevpetrov](https://github.com/iliyanpetevpetrov)**: firmware 13.40 and waiting for the hook's result (#130).
 - **[@emoose](https://github.com/emoose)**: payloads that name themselves, so a newer copy replaces an older one (#110).
