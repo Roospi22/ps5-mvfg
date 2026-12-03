@@ -280,6 +280,28 @@ static void nap(unsigned s) {
     check_stop();
 }
 
+/* 2026-12-03 (base PS5; LPZ Framegen c65686d): after the game closes the system is still tearing it down, and a quick
+ * relaunch can show its pid again for a moment. Arming (a new payload that starts looking for the game) waits until
+ * GAME_QUIET_S polls a second apart in a row have found no game - any sighting starts the count again. */
+#ifndef GAME_QUIET_S
+#define GAME_QUIET_S 10
+#endif
+static void wait_game_quiet(unsigned cycle) {
+    unsigned quiet = 0, waited = 0, seen = 0;
+    while (quiet < GAME_QUIET_S) {
+        if (find_game() > 0) {
+            quiet = 0;
+            seen++;
+        } else {
+            quiet++;
+        }
+        nap(1);
+        waited++;
+    }
+    logf_("cycle %u: no game for %d s in a row (%u s after it closed%s) - arming\n", cycle, GAME_QUIET_S, waited,
+          seen ? ", it was seen again meanwhile" : "");
+}
+
 #include "../one/sensors.inc" /* the stats overlay's readings (shared with the one payload, ps5fg.c) */
 
 /* the readings, once a second while the overlay is on and the game runs */
@@ -331,7 +353,7 @@ int main(void) {
                   cycle);
             while (find_game() > 0)
                 nap(2);
-            nap(2);
+            wait_game_quiet(cycle);
         }
         if (exists(NOAUTO)) {
             logf_("cycle %u: Auto-launch is OFF (the menu) - this launch runs without frame generation; start the "
@@ -355,6 +377,7 @@ int main(void) {
                 nap(2);
             while (find_game() == pid)
                 nap(2);
+            wait_game_quiet(cycle);
             continue;
         }
         (void)unlink(RUN_LOG); /* this session's counters only */
@@ -421,7 +444,7 @@ int main(void) {
               healthy ? (off ? "ran, generation switched off" : "ran")
               : loaded ? "loaded but never ran properly - the next launch runs without it"
                        : "not loaded - its loader report stays as " LOADER_PREV " after the next arming");
-        nap(2);
+        wait_game_quiet(cycle);
     }
     return 0;
 }
