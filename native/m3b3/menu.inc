@@ -944,6 +944,7 @@ static void menu_read_switches(void)
     g_ival[IT_WEATHER] = flag_on("patch-weather") ? 1 : 0;
     g_ival[IT_RES] = flag_on("profile-perf") ? 3 : flag_on("profile-fast") ? 2 : flag_on("profile-balanced") ? 1 : 0;
     g_ival[IT_AUTO] = flag_on("noauto") ? 1 : 0; /* ON unless /data/ps5-fg-noauto (native/auto) */
+    g_ival[IT_LIGHTGFX] = flag_on("patch-lightgfx-off") ? LGFX_OFF : flag_on("patch-lightgfx") ? LGFX_ON : LGFX_AUTO;
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
      * reset); otherwise the game's own 1440p */
     g_ival[IT_UPSCALER] = flag_on("upscaler-taa") ? UPS_TAA : UPS_OFF; /* OFF unless picked */
@@ -1013,6 +1014,8 @@ static void menu_write_switches(void)
     flag_set("profile-fast", g_ival[IT_RES] == 2);
     flag_set("profile-perf", g_ival[IT_RES] == 3);
     flag_set("noauto", g_ival[IT_AUTO] == 1);
+    flag_set("patch-lightgfx", g_ival[IT_LIGHTGFX] == LGFX_ON); /* AUTO: neither (the payload decides by the model) */
+    flag_set("patch-lightgfx-off", g_ival[IT_LIGHTGFX] == LGFX_OFF);
     if (g_ival[IT_UPSCALER] != UPS_PSSR) /* live: upscale_live.inc puts its hook in / out */
         flag_set("upscaler-taa", g_ival[IT_UPSCALER] == UPS_TAA);
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset */
@@ -1864,10 +1867,10 @@ static void menu_poll(void)
     const int pr = g_ival[IT_PRESET];
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "menu: switches written (preset %s | mode %d generator %d sharpness %d color %d | hud %d uimask %d scenes %d "
-         "guard %d flow %d lsfghdr %d antilag %d | overlay %d noblur %d skipintro %d weather %d resolution %d | upscaler %d "
-         "output %d render %d | your XML patches on %d of %d)\n",
+         "guard %d flow %d lsfghdr %d antilag %d | overlay %d noblur %d skipintro %d weather %d resolution %d lightgfx %d | "
+         "upscaler %d output %d render %d | your XML patches on %d of %d)\n",
          pr >= 0 && pr < g_mp_n ? g_mp[pr].name : "CUSTOM / STOCK", g_ival[IT_MODE], g_ival[IT_GEN], g_ival[IT_RCAS],
          g_ival[IT_COLOR], g_ival[IT_HUD], g_ival[IT_UIMASK], g_ival[IT_SCENE], g_ival[IT_GUARD], g_ival[IT_FLOW],
          g_ival[IT_LSFGHDR], g_ival[IT_ANTILAG], g_ival[IT_OVERLAY], g_ival[IT_BLUR], g_ival[IT_SKIPINTRO], g_ival[IT_WEATHER], g_ival[IT_RES],
-         g_ival[IT_UPSCALER], g_out_pick, g_render_size, mx_count_on(), g_mx_n);
+         g_ival[IT_LIGHTGFX], g_ival[IT_UPSCALER], g_out_pick, g_render_size, mx_count_on(), g_mx_n);
 }

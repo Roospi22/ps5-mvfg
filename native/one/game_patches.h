@@ -215,6 +215,17 @@ static const struct gp_line gp_l11[] = {
     {0x018e7421, 47, gp_o11_1, gp_n11_1},
     {0x018e749f, 4, gp_o11_2, gp_n11_2},
 };
+static const uint8_t gp_o12_0[] = {0x8b, 0x83, 0x64, 0x0c, 0x00, 0x00};
+static const uint8_t gp_n12_0[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0x90};
+static const uint8_t gp_o12_1[] = {0x8b, 0x83, 0xa8, 0x0d, 0x00, 0x00};
+static const uint8_t gp_n12_1[] = {0x31, 0xc0, 0x90, 0x90, 0x90, 0x90};
+static const uint8_t gp_o12_2[] = {0x8b, 0x83, 0xa4, 0x0d, 0x00, 0x00};
+static const uint8_t gp_n12_2[] = {0x31, 0xc0, 0x90, 0x90, 0x90, 0x90};
+static const struct gp_line gp_l12[] = {
+    {0x04374417, 6, gp_o12_0, gp_n12_0},
+    {0x043741b9, 6, gp_o12_1, gp_n12_1},
+    {0x043741c5, 6, gp_o12_2, gp_n12_2},
+};
 static const struct gp_patch GP_PATCHES[] = {
     {"fps-unlock", "60 FPS", 3, gp_l0},
     {"fps-full", "Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", 6, gp_l1},
@@ -228,5 +239,6 @@ static const struct gp_patch GP_PATCHES[] = {
     {"skipintro", "Skip intro logos", 2, gp_l9},
     {"closefix", "Close game fix", 1, gp_l10},
     {"weather", "Dynamic weather", 3, gp_l11},
+    {"lightgfx", "Lighter shadows and volumetrics (base PS5 headroom)", 3, gp_l12},
 };
-#define GP_COUNT 12
+#define GP_COUNT 13

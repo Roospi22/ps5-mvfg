@@ -71,6 +71,7 @@ enum
     IT_UPSCALE, /* the main page: -> the upscaling page */
     IT_UPSCALER, /* upscaling: the upscaler the game uses (MD_UPS_*) */
     IT_ANTILAG,  /* tuning: Anti-Lag 2-style pre-input pacer (/data/ps5-fg-antilag) */
+    IT_LIGHTGFX, /* game patches: lighter shadows and volumetrics (LGFX_*; last, so menu_preview's digits keep their places) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -118,6 +119,12 @@ enum
 {
     BLUR_ON,
     BLUR_OFF
+};
+enum /* Lighter shadows (native/one/patches.inc): AUTO = on for a base PS5 by itself, off on a Pro */
+{
+    LGFX_AUTO,
+    LGFX_ON,  /* /data/ps5-fg-patch-lightgfx */
+    LGFX_OFF  /* /data/ps5-fg-patch-lightgfx-off */
 };
 enum
 {
@@ -174,7 +181,7 @@ static const md_item MD_IT[IT_COUNT] = {
     {"☀", "Color & contrast", 4, {"OFF", "SUBTLE", "VIVID", "CINEMA"},
      "Vibrance & highlight-safe contrast in the RCAS pass.\nApplies at once (SDR + HDR; free when RCAS is on)."},
     {"☰", "Tuning", 0, {}, "The HUD, Anti-Lag, scene changes, character guard, LSFG\nsettings - and saving your own preset."},
-    {"⚙", "Game patches", 0, {}, "Resolution, overlay, blur, intro, weather, auto-launch\nand your own XML patches: no PS Patch System needed."},
+    {"⚙", "Game patches", 0, {}, "Resolution, overlay, blur, shadows, intro, weather,\nauto-launch and your own XML patches (no Patch System)."},
     {"▣", "HUD", 3, {"DETECT", "ALWAYS", "SOFT", "OTHER"}, ""}, /* help: MD_HUD_HELP */
     {"▦", "UI masks", 3, {"ON", "OFF", "SHOW"},
      "ON: the game’s own UI layer keeps all HUD and subtitles\nsharp. OFF: the HUD setting above. SHOW tints it."},
@@ -206,6 +213,8 @@ static const md_item MD_IT[IT_COUNT] = {
     {"✦", "Upscaler", MD_UPS_PICK, {}, ""}, /* values and help: MD_UPS_NAMES / MD_UPS_HELP (md_page_set) */
     {"⚡", "Anti-Lag", 2, {"OFF", "ON"},
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
+    {"☀", "Lighter shadows", 3, {"AUTO", "ON", "OFF"},
+     "Simpler shadows & fog: GPU time for frame generation.\nAUTO: on for a base PS5, off on a Pro. Next launch."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -329,7 +338,7 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
 static void md_build_pages(const md_state &s)
 {
     static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
-    static const int PATCHES[] = {IT_RES, IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_WEATHER, IT_AUTO, IT_XML};
+    static const int PATCHES[] = {IT_RES, IT_OVERLAY, IT_BLUR, IT_LIGHTGFX, IT_SKIPINTRO, IT_WEATHER, IT_AUTO, IT_XML};
     const int gen = s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;
     tuning[n++] = IT_HUD;

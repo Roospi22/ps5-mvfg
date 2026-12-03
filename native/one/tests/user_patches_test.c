@@ -135,9 +135,31 @@ static void test_repo_xml(const char *path) {
         }
         n++;
     }
-    CHECK(n == 12, "%d entries in the repo's XML (12 expected: with pssr-35, ps5-preset and weather)", n);
+    CHECK(n == 13, "%d entries in the repo's XML (13 expected: with pssr-35, ps5-preset, weather and lightgfx)", n);
     /* every built-in patch is one of the repo XML's entries, line for line (make_xml.py made both) */
     free(b);
+    /* lighter shadows (2026-12-03): on by default on a base PS5, so combined with everything - it shares no byte with
+     * frame generation's own sites (UP_KEEP), the game check's regions, or another built-in patch */
+    int lg = -1;
+    for (int i = 0; i < GP_COUNT; i++)
+        if (strcmp(GP_PATCHES[i].id, "lightgfx") == 0)
+            lg = i;
+    CHECK(lg >= 0 && GP_PATCHES[lg].nlines == 3, "lightgfx: %d", lg);
+    for (uint32_t j = 0; lg >= 0 && j < GP_PATCHES[lg].nlines; j++) {
+        const struct gp_line *x = &GP_PATCHES[lg].lines[j];
+        const uint32_t va = x->addr - GP_BASE;
+        CHECK(va < 0x8f692dcu, "lightgfx line %u (%#x) is not in the game's code", j, x->addr);
+        for (size_t k = 0; k < sizeof(UP_KEEP) / sizeof(UP_KEEP[0]); k++)
+            CHECK(!up_overlaps(va, x->len, UP_KEEP[k].va, UP_KEEP[k].len), "lightgfx line %u overlaps %s", j,
+                  UP_KEEP[k].what);
+        for (size_t k = 0; k < sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]); k++)
+            CHECK(!up_overlaps(va, x->len, FP_REGIONS[k].va, FP_REGIONS[k].len), "lightgfx line %u in fingerprint %zu",
+                  j, k);
+        for (int i = 0; i < GP_COUNT; i++)
+            for (uint32_t m = 0; i != lg && m < GP_PATCHES[i].nlines; m++)
+                CHECK(!up_overlaps(x->addr, x->len, GP_PATCHES[i].lines[m].addr, GP_PATCHES[i].lines[m].len),
+                      "lightgfx line %u overlaps \"%s\"", j, GP_PATCHES[i].name);
+    }
     printf("repo XML: %d entries\n", n);
 }
 
@@ -371,7 +393,7 @@ static void test_apply(const char *repo_xml) {
 
     up_load();
     CHECK(up_nfiles == 2, "files read %d (the other game's is skipped)", up_nfiles);
-    CHECK(up_n == 14 + 12, "entries %d (14 + 12: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
+    CHECK(up_n == 14 + 13, "entries %d (14 + 13: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
     /* v0.6 TEST 3: the Weather fix (its hook at 0x0191bf25) is unavailable by default, with the reason */
     CHECK(find("Weather") && find("Weather")->state == UP_NA && strcmp(find("Weather")->why, UP_CRASH_WHY) == 0,
           "Weather: unavailable by default (%d \"%s\")", find("Weather") ? find("Weather")->state : -1,

@@ -2,7 +2,8 @@
  * the PS Patch System is not needed for them. Each one is switched on by /data/ps5-fg-patch-<id> (the in-game menu's
  * "Game patches" page writes them; they apply at the next launch):
  *   fps-unlock | fps-40 | fps-full (one of the three), noblur, pssr-off, fpscounter, weather, gpumem (base PS5); closefix is
- *   on unless /data/ps5-fg-patch-closefix-off (v0.7: no menu row).
+ *   on unless /data/ps5-fg-patch-closefix-off (v0.7: no menu row); lightgfx is on by itself on a base PS5 unless
+ *   /data/ps5-fg-patch-lightgfx-off (2026-12-03), on a Pro only when /data/ps5-fg-patch-lightgfx is there.
  * Then the players' own XML patches (user_patches.inc), in the same stop.
  * m2inj calls one_patch_game (M2INJ_PATCH) once for a new game process, before anything else - before the game check,
  * which then sees "PSSR off" as the 13.00 backport has it (as native/patch/pssroff.elf does).
@@ -337,6 +338,22 @@ int one_patch_game(int pid) {
                 if (!said)
                     out("game patches: \"%s\" on by default in this build (/data/ps5-fg-patch-%s-off turns it off)\n",
                         GP_PATCHES[i].name, id);
+            }
+        }
+        /* lighter shadows and volumetrics (2026-12-03, LPZ Framegen's GFX_FIX): GPU time back for frame generation on
+         * a base PS5, where 40 -> 120 has the least room - on there by itself, unless /data/ps5-fg-patch-lightgfx-off
+         * (the menu's Game patches page, Lighter shadows OFF). A Pro, or a console not known, keeps the game's
+         * graphics unless /data/ps5-fg-patch-lightgfx (the row's ON). The -off switch wins. */
+        if (strcmp(id, "lightgfx") == 0) {
+            if (gp_on("lightgfx-off")) {
+                if (!said)
+                    out("game patches: \"%s\" off (/data/ps5-fg-patch-lightgfx-off)\n", GP_PATCHES[i].name);
+                want[i] = 0;
+            } else if (!want[i] && model == GP_MODEL_BASE) {
+                want[i] = 1;
+                if (!said)
+                    out("game patches: base PS5: \"%s\" on by default - GPU time for frame generation "
+                        "(/data/ps5-fg-patch-lightgfx-off turns it off)\n", GP_PATCHES[i].name);
             }
         }
         /* the close game fix: on unless /data/ps5-fg-patch-closefix-off (no menu row since v0.7 - it only fixes

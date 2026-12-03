@@ -91,6 +91,14 @@ weather_fix = [(0x057bb0f0, "554157", "31c0c3"),
                (0x018e7421, "488b74d608488d3cbf31d2440fb74cfe1041f7f1418957084c8b44fe08488b3d63fc2a0c418b0490488d34808d42ff",
                             "6bc043660f1f44000031d241b9b500000041f7f10f1f40000f1f440000488b3d63fc2a0c89d06690488d34808d4272"),
                (0x018e749f, "418b0c90", "89d16690")]
+# lighter shadows and volumetrics: GPU time back for frame generation on a base PS5. The three reads of the graphics
+# settings that pick the shadow map's tier (an index 0..3 into a table of sizes) and the volumetrics' raymarch and light
+# tiers, each copied to a global the renderer uses: "mov eax, [rbx+...]" becomes "mov eax, 1" (shadow map tier 1) and
+# "xor eax, eax" (volumetrics tier 0). Sites and values from LPZ Framegen (Lilpez, GPL-3.0; its GFX_FIX, on by default
+# there for frame generation's headroom); no code from it is included.
+light_gfx = [(0x04374417, "8b83640c0000", "b80100000090"),   # shadow map tier -> 1
+             (0x043741b9, "8b83a80d0000", "31c090909090"),   # volumetrics raymarch tier -> 0
+             (0x043741c5, "8b83a40d0000", "31c090909090")]   # volumetrics light tier -> 0
 variants = [
   ("60 FPS", "Criminal's original. Requires 120 HZ screen and 120 HZ forced on in settings menu of PS Patch System.", "Criminal", fps),
   ("Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", "Untested. Flip rate 0 instead of 1: caps at the screen refresh. 60 Hz screen = 60 without forcing 120 Hz; 120 HZ forced = no cap below 120, use with VRR (Apply to Unsupported Games). Enable only one the game patch.", "Criminal + flip-rate edit", fps + flip(0)),
@@ -104,7 +112,17 @@ variants = [
   ("Skip intro logos", "Skips the logo movie at startup.", "ZiZc3", skip_intro),
   ("Close game fix", "Fixes the hang and the CE-108255-1 error when you close the game from the PS menu after loading a save.", "Eizovoid", close_fix),
   ("Dynamic weather", "Experimental. Skips the calendar forecast and lets the weather cycle pick from all 181 of the game's cycles (rain, clouds, storms), not only the region's sunny list.", "HSgod", weather_fix),
+  ("Lighter shadows and volumetrics (base PS5 headroom)", "Shadow map at tier 1 (1280, as LPZ Framegen names it) and the volumetrics (raymarch and light) at tier 0: GPU time back for frame generation on a base PS5. The frame generation payload puts it on by itself on a base PS5 (its menu: Game patches, Lighter shadows). Sites and values from LPZ Framegen (Lilpez). Can be combined with the other patches.", "LPZ Framegen (Lilpez)", light_gfx),
 ]
+# the lighter-graphics patch shares no byte with any other built-in patch (it is on by default on a base PS5, so it is
+# combined with every one of them)
+def _overlap(a, al, b, bl): return a < b + bl and b < a + al
+for name, note, author, lines in variants:
+    if lines is light_gfx: continue
+    for addr, o, n in lines:
+        for la, lo, ln in light_gfx:
+            if _overlap(addr, len(o) // 2, la, len(lo) // 2):
+                sys.exit(f"light_gfx {la:#x} overlaps {name} {addr:#x}")
 ok = True
 for name, note, author, lines in variants:
     for addr, o, n in lines:
@@ -132,7 +150,7 @@ if len(sys.argv) > 3:
     ids = {"60 FPS": "fps-unlock", "Full refresh": "fps-full", "PSSR off": "pssr-off", "GPU memory": "gpumem",
            "Built-in FPS": "fpscounter", "Motion blur off": "noblur", "Locked 40": "fps-40",
            "Skip intro": "skipintro", "Close game fix": "closefix", "PSSR scale 35": "pssr-35",
-           "PS5 preset": "ps5-preset", "Dynamic weather": "weather"}
+           "PS5 preset": "ps5-preset", "Dynamic weather": "weather", "Lighter shadows": "lightgfx"}
     def pid_of(name):
         return next(v for k, v in ids.items() if name.startswith(k))
     def carr(h):
