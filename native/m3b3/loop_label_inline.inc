@@ -24,6 +24,7 @@
 
 #include <sys/stat.h>
 #include "pacing_math.h" /* the pacing arithmetic, shared with the host test (tests/pacing_test.c) */
+#include "me_barrier.h"  /* our blocks' barriers on the ME (tests/me_barrier_test.c) */
 
 #define FLIP_RING 16
 struct label_slot
@@ -89,6 +90,8 @@ static uint64_t g_flip_retries = 0;
  * 13.42 HDR: guard_waits 54 % of frames -> 0). The hook then waits until it holds <= 1. /data/ps5-fg-nodrain: off */
 static volatile bool g_drain_off = false;
 static uint64_t g_drain_runs = 0; /* hooks whose back-pressure limit was lowered to 1 */
+/* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
+static volatile bool g_me_wait_on = true;
 static int64_t g_pending_max = 0;
 /* the gate */
 static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submitted (or that has none) */
@@ -905,6 +908,15 @@ static void poll_live_switches(void)
         }
     }
     {
+        const bool me = !sw_on("/data/ps5-fg-pfpwait");
+        if (me != g_me_wait_on)
+        {
+            g_me_wait_on = me;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: our blocks' barriers %s\n",
+                 me ? "on the ME (poll 4)" : "as the driver writes them (PFP, /data/ps5-fg-pfpwait)");
+        }
+    }
+    {
         const bool off = sw_on("/data/ps5-fg-nodrain");
         if (off != g_drain_off)
         {
@@ -1100,6 +1112,51 @@ static bool submit_gate_wait(VkCommandBuffer cmd, uint64_t seq)
 extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, uint32_t max_words,
                                             const void *wait_address, uint32_t wait_value, uint32_t *marker,
                                             uint32_t marker_value); /* patch_driver_ps5inline.py */
+/* base PS5 (2026-12-03): every dispatch's barrier in our blocks waits on the ME with RADV's poll instead of the PFP's
+ * 0x40 (me_barrier.h: the driver's own measurement, ~55 us a PFP barrier on the original PS5, 0.56 us on the ME; MOTION
+ * has ~31 dispatches a block with 1 generated, ~52 with 2). The block is rewritten after ps5vk_ps5_build_inline, before
+ * it is published to the hook. /data/ps5-fg-pfpwait (live) leaves the driver's barriers as they are. */
+extern "C" void ps5vk_debug_gpu_barrier(VkDevice device, uint64_t *fence, uint32_t *last_value, uint32_t *rescues,
+                                        bool *enabled);
+static bool g_me_fence_read = false;
+static uint64_t g_me_fence = 0; /* the device's gpu_fence: the address every barrier writes and waits on */
+static uint64_t g_me_rewrites = 0, g_me_blocks = 0, g_me_mismatches = 0;
+static uint32_t g_me_last = 0;      /* the last block's rewrites */
+static int32_t g_me_last_disp = -2; /* and its dispatches (-1: the walk failed) */
+static uint32_t g_me_logged = 0;
+static void me_rewrite(uint32_t *buf, uint32_t n, uint64_t seq, const char *what)
+{
+    if (!g_me_wait_on || !g_vkdevice)
+        return;
+    if (!g_me_fence_read)
+    {
+        g_me_fence_read = true;
+        ps5vk_debug_gpu_barrier(g_vkdevice, &g_me_fence, nullptr, nullptr, nullptr);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "me barriers: the device's fence %#llx%s\n",
+             (unsigned long long)g_me_fence, g_me_fence ? "" : " - none: the barriers stay on the PFP");
+    }
+    if (!g_me_fence)
+        return;
+    const uint32_t hits = mb_me_barriers(buf, n, g_me_fence);
+    /* the count expected: one barrier per dispatch while the driver's compute barrier is on, none while it is off */
+    const int32_t disp = mb_count_dispatches(buf, n);
+    const int32_t want = ps5vk_debug_compute_barrier(g_vkdevice) ? disp : 0;
+    g_me_rewrites += hits;
+    g_me_blocks++;
+    g_me_last = hits;
+    g_me_last_disp = disp;
+    const bool differs = want < 0 || (uint32_t)want != hits;
+    if (differs)
+        g_me_mismatches++;
+    if (g_me_logged == 0 || (differs && g_me_logged < 9))
+    {
+        g_me_logged++;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "me barriers: %s block %llu: %u barriers on the ME wait (poll 4), %d dispatches%s\n", what,
+             (unsigned long long)seq, hits, (int)disp,
+             !differs ? "" : want < 0 ? " - the packet walk failed (count not checked)" : " - NOT the count expected");
+    }
+}
 #if G6_MVFG
 /* the early snapshot's block for `frame` (mvfg.inc), built by the worker right after the chain of frame - 2: one
  * dispatch, no wait, its own marker */
@@ -1136,6 +1193,7 @@ static void es_build(uint64_t frame)
         g_es_build_fails++;
         return;
     }
+    me_rewrite(s.buf, n, frame, "snapshot");
     s.frame = frame;
     s.words = n;
     __atomic_store_n(&s.state, ES_READY, __ATOMIC_RELEASE);
@@ -1811,6 +1869,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                                        (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
             if (n != 0)
             {
+                me_rewrite(s.buf, n, seq, "chain"); /* before the hook can take it (SLOT_READY below) */
                 s.seq = seq;
                 s.words = n;
                 s.gens = has_gens ? gens : 0;

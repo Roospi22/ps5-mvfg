@@ -163,6 +163,7 @@ fi
 cp "$M3/padhook.inc" /tmp/padhook.inc     # remote camera control for unattended testing (final-1160)
 cp "$M3/antilag.inc" /tmp/antilag.inc     # Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag)
 cp "$M3/pacing_math.h" /tmp/pacing_math.h # the inline loop's pacing arithmetic (host test: tests/run_pacing_test.sh)
+cp "$M3/me_barrier.h" /tmp/me_barrier.h   # the ME wait in our blocks' barriers (host test: tests/run_me_barrier_test.sh)
 cp "$M3/mvfg_spv.h" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp)
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/upscale_live.inc" /tmp/upscale_live.inc # the live render resolution (included by mvview.inc)
