@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include "pacing_math.h" /* the pacing arithmetic, shared with the host test (tests/pacing_test.c) */
 #include "me_barrier.h"  /* our blocks' barriers on the ME (tests/me_barrier_test.c) */
+#include "ev_ring.h"     /* the event trace's lines, written by the housekeeping thread (tests/ev_ring_test.c) */
 
 #define FLIP_RING 16
 struct label_slot
@@ -40,17 +41,21 @@ static uint64_t g_label_fallbacks = 0;
 static int32_t g_last_real_rc = 0;
 static uint64_t g_arms = 1, g_pauses = 0, g_real_fallback_flips = 0;
 /* diagnostic (final-1160 build 11): a trace of the pacing anomalies behind the dropped frames, with times, in
- * /data/ps5-framegen-logs/ps5-fg-events.txt (at most 4000 lines a session; nothing is written while all is well) */
+ * /data/ps5-framegen-logs/ps5-fg-events.txt (at most 4000 lines a session; nothing is written while all is well).
+ * 2026-12-03 (base PS5): EV() no longer writes /data itself - from the game's flip thread, the present thread and the
+ * worker before its copy flag, where a 100-200 ms /data call turned one late frame into a cascade. The line is
+ * formatted at the event into a ring (ev_ring.h) and the housekeeping thread appends it (ev_flush); a full ring drops
+ * and counts. Only if that thread could not start is it written right there, as before. */
+#define EV_FILE "/data/ps5-framegen-logs/ps5-fg-events.txt"
 static uint64_t g_ev_n = 0, g_late_blocks = 0;
+static struct evr g_evr;
 static uint64_t ev_ms(void) { return g_loop_start_tsc ? TSC_NS(g_loop_start_tsc, tsc()) / 1000000ull : 0; }
+static void ev_push(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define EV(...)                                                                                                        \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (g_ev_n < 4000)                                                                                             \
-        {                                                                                                              \
-            g_ev_n++;                                                                                                  \
-            flog("/data/ps5-framegen-logs/ps5-fg-events.txt", __VA_ARGS__);                                                              \
-        }                                                                                                              \
+        if (__atomic_fetch_add(&g_ev_n, 1ull, __ATOMIC_RELAXED) < 4000)                                                \
+            ev_push(__VA_ARGS__);                                                                                      \
     } while (0)
 
 /* ---- display pacing (items 14-15) + the multi-generation settings ---- */
@@ -176,6 +181,51 @@ static volatile int g_sw_lock = 0;
 /* the housekeeping thread could not be started: then the switches are read and written right where they are used,
  * as before the cache (more file I/O on the worker, but a switch created over FTP still applies) */
 static volatile bool g_hk_failed = false;
+static void ev_push(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    if (__atomic_load_n(&g_hk_failed, __ATOMIC_ACQUIRE))
+    {
+        char msg[EVR_LEN];
+        vsnprintf(msg, sizeof(msg), fmt, ap);
+        flog(EV_FILE, "%s", msg); /* no housekeeping thread: written here, as before */
+    }
+    else
+        (void)evr_vpush(&g_evr, fmt, ap);
+    va_end(ap);
+}
+/* the housekeeping thread: the ready lines appended in one open / write / close */
+static void ev_flush(void)
+{
+    char buf[4096];
+    size_t used = 0;
+    int fd = -1;
+    char line[EVR_LEN];
+    int n;
+    while ((n = evr_pop(&g_evr, line, sizeof(line))) >= 0)
+    {
+        if (used + (size_t)n > sizeof(buf))
+        {
+            if (fd < 0)
+                fd = open(EV_FILE, O_WRONLY | O_CREAT | O_APPEND, 0777);
+            if (fd >= 0)
+                (void)!write(fd, buf, used);
+            used = 0;
+        }
+        memcpy(buf + used, line, (size_t)n);
+        used += (size_t)n;
+    }
+    if (used)
+    {
+        if (fd < 0)
+            fd = open(EV_FILE, O_WRONLY | O_CREAT | O_APPEND, 0777);
+        if (fd >= 0)
+            (void)!write(fd, buf, used);
+    }
+    if (fd >= 0)
+        close(fd);
+}
 static int sw_find(const char *path)
 {
     const int n = __atomic_load_n(&g_sw_n, __ATOMIC_ACQUIRE);
@@ -236,6 +286,7 @@ static void sw_set(const char *path, bool on)
     __atomic_store_n(&g_sw[i].want, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 static volatile bool g_hk_counters = false; /* the worker asks for the counters file */
+static const char *volatile g_hk_counters_why = nullptr; /* its reason when not "running" (a pause: a literal) */
 static volatile uint64_t g_hk_rounds = 0, g_hk_max_ns = 0;
 static void write_counters(const char *why);
 static void *hk_thread(void *arg)
@@ -265,8 +316,12 @@ static void *hk_thread(void *arg)
             }
             next = now + NS_TO_TSC(250000000ull);
         }
+        ev_flush(); /* the event trace's lines (EV) */
         if (__atomic_exchange_n(&g_hk_counters, false, __ATOMIC_ACQ_REL))
-            write_counters("running");
+        {
+            const char *why = __atomic_exchange_n(&g_hk_counters_why, (const char *)nullptr, __ATOMIC_ACQ_REL);
+            write_counters(why ? why : "running");
+        }
         const uint64_t d = TSC_NS(now, tsc());
         if (d > g_hk_max_ns)
             g_hk_max_ns = d;
@@ -279,6 +334,7 @@ alignas(0x4000) static uint8_t g_hk_stack[128u * 1024u];
 static bool g_hk_ok = false;
 static void start_hk_thread(void)
 {
+    evr_init(&g_evr); /* (lines pushed before this - none: EV runs only once the loop does) */
     pthread_attr_t attr;
     pthread_t th = {};
     if (pthread_attr_init(&attr) != 0)
@@ -984,7 +1040,15 @@ static void fg_pause(const char *why)
     if (g_handle >= 0)
         g_rate_restore_rc = sceVideoOutSetFlipRate((int32_t)g_handle, g_game_flip_rate);
     g_rate_applied = -1; /* the next arm sets our rate again (setfliprate_hook forwards the game's meanwhile) */
-    write_counters(why);
+    /* the counters file by the housekeeping thread: fg_pause runs on the game's flip thread too (the hook's "worker
+     * too far behind"), where a /data write is the stall it pauses for */
+    if (g_hk_ok)
+    {
+        __atomic_store_n(&g_hk_counters_why, why, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_hk_counters, true, __ATOMIC_RELEASE);
+    }
+    else
+        write_counters(why);
 }
 
 extern "C" uint32_t ps5vk_debug_compute_barrier(VkDevice device);
@@ -1299,13 +1363,15 @@ static void inline_counters_append(void)
 {
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "inline: %s cmd_ring %s (switches %llu) calls %llu misses %llu bad %llu build_fails %llu avg_words %llu "
-         "nop_delta %lld | marker_wait_ms %llu marker_timeouts %llu | copy_flag %llu chain_marker %u\n",
+         "nop_delta %lld | marker_wait_ms %llu marker_timeouts %llu | copy_flag %llu chain_marker %u | events %llu "
+         "(queued %llu dropped %llu)\n",
          g_inline_on ? "on" : "OFF", g_cmd_ring_ok && g_cmd_ring_on ? "on" : "OFF",
          (unsigned long long)g_cmd_ring_switches, (unsigned long long)g_inline_calls, (unsigned long long)g_inline_misses,
          (unsigned long long)g_inline_bad, (unsigned long long)g_build_fails,
          (unsigned long long)(g_inline_calls ? g_inline_words / g_inline_calls : 0), (long long)g_nop_delta,
          (unsigned long long)(g_marker_wait_ns / 1000000ull), (unsigned long long)g_marker_timeouts,
-         (unsigned long long)(g_copy_flag ? *g_copy_flag : 0), g_chain_marker ? (unsigned)*g_chain_marker : 0u);
+         (unsigned long long)(g_copy_flag ? *g_copy_flag : 0), g_chain_marker ? (unsigned)*g_chain_marker : 0u,
+         (unsigned long long)g_ev_n, (unsigned long long)g_evr.pushed, (unsigned long long)g_evr.drops);
 #if G6_MVFG
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "mvfg: %s ready %d switches %llu blocks %llu generating %llu | stale %s blocks %llu (no new motion: menus) "
