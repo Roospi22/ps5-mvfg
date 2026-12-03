@@ -319,6 +319,12 @@ static int32_t g_rate_rc = 1, g_rate_restore_rc = 1; /* 1 = not called yet */
 static int32_t g_game_flip_rate = 1;
 static int32_t g_reg_handle = -1; /* the game's VideoOut handle, from m2inj's struct (its RegisterBuffers2 call) */
 static uint64_t g_rate_calls = 0;
+/* base PS5 pacing (2026-12-03, LPZ Framegen befd27f): the game's own sceVideoOutSetFlipRate goes through our hook
+ * (setfliprate_hook below). With it in, the loop sets VideoOut's rate only when the rate it wants changes (and at every
+ * arm / unpause: g_rate_applied -1), instead of on every frame - LPZ measured that repeated SetFlipRate calls upset
+ * VideoOut's rhythm (18 / 51 ms flip pairs). -1 = not set since the last arm (the pause / stop restore clears it). */
+static volatile int32_t g_rate_applied = -1;
+static volatile int64_t g_rate_applied_handle = -1;
 static uint64_t g_last_flip_tsc = 0, g_limit_wait_ns = 0, g_limited = 0;
 static uint64_t g_loop_start_tsc = 0, g_loop_end_tsc = 0;
 
@@ -347,6 +353,36 @@ static inline uint64_t tsc(void)
  * the flip hook, in the one RELRO lift (a second lift at runtime faulted, run 191246). It only forwards unless the
  * probe is capturing. */
 #define SUBMITDCB_GOT_ADDR (GAME_BASE + 0xa3eb480)
+/* sceVideoOutSetFlipRate's GOT slot (NID CBiu4mCE1DA; LPZ Framegen's MH_RATE_GOT, the same game build 01.002.001), on
+ * the same page as SetFlip's (0xa3e8000): its hook goes in in the same one RELRO lift. The game asks VideoOut for 30 Hz
+ * (rate 1) in menus and cutscenes; while our loop runs that would hold each of our flips 2 vblanks. */
+#define SETFLIPRATE_GOT_ADDR (GAME_BASE + 0xa3eaab8)
+static uint64_t g_orig_setfliprate = 0;      /* the game's SetFlipRate (0: the hook is not installed) */
+static uint64_t g_setfliprate_slot_value = 0; /* what the slot held at install (logged) */
+static bool g_rate_hook_skipped = false;      /* /data/ps5-fg-noratehook was there at install */
+/* the live A/B /data/ps5-fg-noratehook (poll_live_switches): the hook forwards every call and the loop sets the rate
+ * on every frame again, as before */
+static volatile bool g_rate_hook_off = false;
+static volatile int32_t g_game_rate_wish = -1;                 /* the rate the game asked for last (-1: none yet) */
+static volatile uint64_t g_game_rate_calls = 0, g_game_rate_held = 0; /* its calls; those held while the loop ran */
+/* the game's SetFlipRate: recorded; while the loop runs (armed, not paused or stopped) the call is held - the rate is
+ * ours, the game's pace is our limiter's - otherwise it goes through as before */
+static int32_t setfliprate_hook(int32_t handle, int32_t rate)
+{
+    g_game_rate_wish = rate;
+    __atomic_add_fetch(&g_game_rate_calls, 1, __ATOMIC_RELAXED);
+    if (g_loop_ready && !g_stopped && !g_rate_hook_off)
+    {
+        __atomic_add_fetch(&g_game_rate_held, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return ((int32_t (*)(int32_t, int32_t))(uintptr_t)g_orig_setfliprate)(handle, rate);
+}
+/* the loop's rate calls: once per change while the hook holds the game's calls, else on every frame (as before) */
+static inline bool rate_hook_active(void)
+{
+    return g_orig_setfliprate != 0 && !g_rate_hook_off;
+}
 /* the build switches (G6_MVVIEW below): the header is included again before loop_label.inc (identical defines); without
  * this the #if G6_MVVIEW blocks here were compiled out silently and the hook never went in (probes 2 and 4) */
 #include "g6_build_config.h"
@@ -385,6 +421,20 @@ static bool write_setflip_got(uint64_t value)
         }
     }
 #endif
+    /* the game's SetFlipRate, on the page just made writable, only if the slot holds exactly what this module's own
+     * import of sceVideoOutSetFlipRate resolved to (as LPZ checks it: another mod may have hooked it, or the slot is
+     * not bound yet - then it stays as it is and the loop sets the rate every frame, as before) */
+    if ((SETFLIPRATE_GOT_ADDR & ~0x3fffull) == page && !g_rate_hook_skipped)
+    {
+        const uint64_t cur = *(volatile uint64_t *)SETFLIPRATE_GOT_ADDR;
+        const uint64_t mine = (uint64_t)(uintptr_t)&sceVideoOutSetFlipRate;
+        g_setfliprate_slot_value = cur;
+        if (mine && cur == mine)
+        {
+            g_orig_setfliprate = mine;
+            *(volatile uint64_t *)SETFLIPRATE_GOT_ADDR = (uint64_t)(uintptr_t)&setfliprate_hook;
+        }
+    }
     mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
     return true;
 }
@@ -436,6 +486,7 @@ static void stop_loop(const char *why)
     /* the game's own lock back on the handle (30 Hz at 60, 40 at 120: g_game_flip_rate) */
     if (g_handle >= 0)
         g_rate_restore_rc = sceVideoOutSetFlipRate((int32_t)g_handle, g_game_flip_rate);
+    g_rate_applied = -1; /* (the hook forwards the game's calls again: g_stopped) */
     /* NOTE: no GOT restore. The RELRO lift worked once (install) but the second store
      * faulted (run 191246) - and the hook forwards flips harmlessly once stopped, so the
      * game keeps running with it installed. The GOT stays pointing at flip_hook forever. */
@@ -2291,12 +2342,25 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         if (!orig || (orig >= GAME_BASE && orig < GAME_BASE + 0xe7c8000))
             return 16; /* the original must be a libSceAgc function */
         g_orig_setflip = orig;
+        {
+            struct stat st;
+            g_rate_hook_skipped = stat("/data/ps5-fg-noratehook", &st) == 0; /* the A/B: no flip-rate hook at all */
+        }
         if (!write_setflip_got((uint64_t)(uintptr_t)&flip_hook))
             return 17; /* mprotect refused the RELRO lift */
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "dcbprobe: SubmitDcb hook %s (slot %#llx held %#llx, our import %#llx)\n",
              g_orig_submitdcb ? "installed" : "NOT installed (the slot does not match our import)",
              (unsigned long long)SUBMITDCB_GOT_ADDR, (unsigned long long)g_submitdcb_slot_value,
              (unsigned long long)(uintptr_t)&sceAgcDriverSubmitDcb);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "flip rate hook: %s (slot %#llx held %#llx, our import %#llx) - %s\n",
+             g_orig_setfliprate ? "installed"
+             : g_rate_hook_skipped ? "NOT installed (/data/ps5-fg-noratehook)"
+                                   : "NOT installed (the slot does not match our import)",
+             (unsigned long long)SETFLIPRATE_GOT_ADDR, (unsigned long long)g_setfliprate_slot_value,
+             (unsigned long long)(uintptr_t)&sceVideoOutSetFlipRate,
+             g_orig_setfliprate ? "the game's rate calls are held while frame generation runs; ours only on a change"
+                                : "our rate set on every frame, as before");
         g_loop_ready = true;
     }
     write_counters("armed");
