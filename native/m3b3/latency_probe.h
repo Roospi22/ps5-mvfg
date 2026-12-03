@@ -8,7 +8,8 @@
  * (sceVideoOutGetFlipStatus: our flips are the only ones on the handle while the loop runs, so the one on screen is
  * number vo_flips - pending - 1, as take_buffer counts it). A frame whose flip is the one on screen takes VideoOut's
  * own time of that flip (when it lies between the submit and now); one already replaced by a later flip takes the
- * time it was seen at - an upper bound, counted apart. Nothing here waits or writes into the game. */
+ * time it was seen at - an upper bound, kept in its own numbers (approx_*) so it never blurs the exact ones. Nothing
+ * here waits or writes into the game. */
 #ifndef LATENCY_PROBE_H
 #define LATENCY_PROBE_H
 #include <stdbool.h>
@@ -30,17 +31,21 @@ struct lp_pending
 };
 struct lp_stats
 {
-    uint64_t n, sum_ns, max_ns, approx, dropped, no_pad;
-    uint32_t hist[LP_BUCKETS];
+    uint64_t n, sum_ns, max_ns;                    /* exact: closed at VideoOut's own flip time */
+    uint32_t hist[LP_BUCKETS];                     /* exact only */
+    uint64_t approx, approx_sum_ns, approx_max_ns; /* upper bounds (closed at the time of the question) */
+    uint64_t dropped, no_pad;
 };
 
-/* the pad hook: is this read the frame's first? (mark = the seq last stamped) */
+/* the pad hook: is this read the frame's first? (mark = the seq last stamped). Atomic: the game may read the
+ * controller from two threads, and only one of them may take the frame's first read. */
 static inline bool lp_first_read(uint64_t *mark, uint64_t frame_seq)
 {
-    if (*mark == frame_seq)
-        return false;
-    *mark = frame_seq;
-    return true;
+    uint64_t old = __atomic_load_n(mark, __ATOMIC_ACQUIRE);
+    while (old != frame_seq)
+        if (__atomic_compare_exchange_n(mark, &old, frame_seq, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    return false;
 }
 static inline void lp_stamp(struct lp_pad_stamp *ring, uint64_t frame_seq, uint64_t tsc)
 {
@@ -102,20 +107,26 @@ static inline uint32_t lp_check(struct lp_pending *p, struct lp_stats *st, int64
     {
         if (!p[i].used || (int64_t)p[i].flip_no > on_screen)
             continue;
-        uint64_t end = now;
         if ((int64_t)p[i].flip_no == on_screen && flip_tsc >= p[i].submit_tsc && flip_tsc <= now)
-            end = flip_tsc;
+        {
+            if (flip_tsc > p[i].pad_tsc)
+                lp_add(st, (flip_tsc - p[i].pad_tsc) * 1000000ull / ticks_per_ms);
+        }
         else
+        {
+            const uint64_t ns = now > p[i].pad_tsc ? (now - p[i].pad_tsc) * 1000000ull / ticks_per_ms : 0;
             st->approx++;
-        if (end > p[i].pad_tsc)
-            lp_add(st, (end - p[i].pad_tsc) * 1000000ull / ticks_per_ms);
+            st->approx_sum_ns += ns;
+            if (ns > st->approx_max_ns)
+                st->approx_max_ns = ns;
+        }
         p[i].used = false;
         closed++;
     }
     return closed;
 }
 
-/* the q-th percentile (0..100) in ms, from the 1 ms buckets (upper edge of the bucket it falls in) */
+/* the q-th percentile (0..100) of the exact ones in ms, from the 1 ms buckets (upper edge of the bucket it falls in) */
 static inline uint32_t lp_percentile_ms(const struct lp_stats *st, uint32_t q)
 {
     if (!st->n)

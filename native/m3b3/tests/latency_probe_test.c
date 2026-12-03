@@ -26,6 +26,7 @@ int main(void)
         CHECK(lp_first_read(&mark, 5), "first read of frame 5");
         CHECK(!lp_first_read(&mark, 5), "second read of frame 5");
         CHECK(lp_first_read(&mark, 6), "first read of frame 6");
+        CHECK(!lp_first_read(&mark, 6) && mark == 6, "second read of frame 6");
     }
     /* stamps by seq, overwritten after LP_RING frames */
     {
@@ -76,13 +77,18 @@ int main(void)
         memset(&st, 0, sizeof st);
         lp_record(p, &st, 1, 10, 1000 * TPMS, 900 * TPMS);
         lp_check(p, &st, 12, 1100 * TPMS, 1200 * TPMS, TPMS); /* flip 12 on screen: 10 is older */
-        CHECK(st.n == 1 && st.approx == 1, "approx closed");
-        CHECK(st.max_ns == 300000000ull, "upper bound 300 ms, got %llu", (unsigned long long)st.max_ns);
+        CHECK(st.n == 0 && st.approx == 1, "approx closed, apart from the exact ones");
+        CHECK(st.approx_max_ns == 300000000ull && st.approx_sum_ns == 300000000ull, "upper bound 300 ms, got %llu",
+              (unsigned long long)st.approx_max_ns);
+        CHECK(st.max_ns == 0 && lp_percentile_ms(&st, 95) == 0, "the exact numbers untouched");
         lp_record(p, &st, 2, 20, 2000 * TPMS, 1950 * TPMS);
         lp_check(p, &st, 19, 0, 2100 * TPMS, TPMS); /* not on screen yet */
-        CHECK(st.n == 1, "still pending");
+        CHECK(st.approx == 1, "still pending");
         lp_check(p, &st, 20, 5 * TPMS, 2100 * TPMS, TPMS); /* VideoOut's time before the submit: not believed */
-        CHECK(st.n == 2 && st.approx == 2, "unbelievable time -> approx");
+        CHECK(st.n == 0 && st.approx == 2, "unbelievable time -> approx");
+        lp_record(p, &st, 3, 30, 3000 * TPMS, 2960 * TPMS);
+        lp_check(p, &st, 30, 3010 * TPMS, 3100 * TPMS, TPMS); /* exact: 50 ms */
+        CHECK(st.n == 1 && st.max_ns == 50000000ull && st.approx == 2, "an exact one beside the approx ones");
     }
     /* no pad stamp, and a full table */
     {

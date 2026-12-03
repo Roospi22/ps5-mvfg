@@ -1101,6 +1101,10 @@ static uint32_t menu_pad_merge(int32_t handle, uint32_t b, uint64_t now)
 }
 static int32_t menu_pad_hook(int32_t handle, void *data)
 {
+    /* pad -> screen latency (loop_label_inline.inc): the frame's first read is stamped here, before the game reads;
+     * with /data/ps5-fg-prepace it may wait first (bounded: one period), so the game reads the controller after the
+     * wait. Outside g_mpad_lock, so the menu thread is never held by it. */
+    lat_pad_pre(g_menu_open || g_mpad_hold);
     const int32_t rc = ((pad_read_fn)(uintptr_t)g_menu_orig_pad)(handle, data);
     g_menu_pad_calls++;
     if (rc != 0 || !data)
@@ -1115,11 +1119,7 @@ static int32_t menu_pad_hook(int32_t handle, void *data)
     const uint32_t b = menu_pad_merge(handle, own & 0x7fffffffu, now);
     menu_input(b, now);
     const bool mask = g_menu_open || g_mpad_hold || (b & MENU_COMBO) == MENU_COMBO;
-    /* pad -> screen latency (loop_label_inline.inc): the frame's first read is stamped; with /data/ps5-fg-prepace it
-     * may wait there (bounded: one period) - after the lock, so the menu thread is never held by it */
-    const bool first_menu_open = g_menu_open;
     __atomic_store_n(&g_mpad_lock, 0, __ATOMIC_RELEASE);
-    lat_pad_read(now, first_menu_open);
     if (mask)
     {
         *(uint32_t *)d = own & 0x80000000u; /* no buttons (the top bit is not a button) */
