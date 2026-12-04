@@ -1254,6 +1254,9 @@ static uint32_t menu_pad_merge(int32_t handle, uint32_t b, uint64_t now)
 static int32_t menu_pad_hook(int32_t handle, void *data)
 {
     antilag_on_pad_pre(handle, g_menu_open);
+    /* pad -> screen latency (loop_label_inline.inc): the frame's first read is stamped here, after Anti-Lag's wait and
+     * right before the game reads. Read-only. */
+    lat_pad_pre();
     const int32_t rc = ((pad_read_fn)(uintptr_t)g_menu_orig_pad)(handle, data);
     g_menu_pad_calls++;
     if (rc != 0 || !data)

@@ -166,6 +166,7 @@ cp "$M3/pacing_math.h" /tmp/pacing_math.h # the inline loop's pacing arithmetic 
 cp "$M3/me_barrier.h" /tmp/me_barrier.h   # the ME wait in our blocks' barriers (host test: tests/run_me_barrier_test.sh)
 cp "$M3/ev_ring.h" /tmp/ev_ring.h         # the event trace's ring, off the frame threads (host test: tests/run_ev_ring_test.sh)
 cp "$M3/present_guard.h" /tmp/present_guard.h # no torn generated frame flipped (host test: tests/run_present_guard_test.sh)
+cp "$M3/latency_probe.h" /tmp/latency_probe.h # pad -> screen latency (host test: tests/run_latency_probe_test.sh)
 cp "$M3/mvfg_spv.h" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp)
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/upscale_live.inc" /tmp/upscale_live.inc # the live render resolution (included by mvview.inc)

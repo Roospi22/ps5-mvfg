@@ -205,6 +205,7 @@ static uint64_t g_gate_waits = 0, g_gate_wait_ns = 0, g_gate_timeouts = 0, g_gat
 static uint64_t g_gate_off_until = 0, g_gate_rearms = 0;
 /* the per-buffer guard */
 static uint64_t g_vo_flips = 0;                              /* flips we submitted (ok) while armed */
+static volatile uint64_t g_lp_last_submit = 0; /* tsc() right after our last successful submit (lat_check) */
 static int64_t g_buf_last[4] = {-1000, -1000, -1000, -1000}; /* the flip number that last showed each buffer */
 static uint32_t g_rr = 0;
 static uint64_t g_gen_made[3] = {0, 0, 0}; /* frames by how many generated frames they showed */
@@ -456,6 +457,8 @@ static int32_t flip_retry(int32_t handle, int32_t index, int32_t mode, int64_t a
         (void)sceVideoOutWaitVblank(handle);
         rc = sceVideoOutSubmitFlip(handle, index, mode, arg);
     }
+    if (rc == 0)
+        g_lp_last_submit = tsc(); /* the clock check (lat_check) */
     return rc;
 }
 
@@ -525,6 +528,80 @@ __attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, con
 }
 
 #include "antilag.inc" /* Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag) */
+
+/* ---- pad -> screen latency (2026-12-03, VibePorter's idea 2 on PR #170) ----
+ * menu_pad_hook (menu.inc) calls lat_pad_pre for every controller read the game makes, after Anti-Lag's wait and
+ * right before the original read. The first read after a flip stamps the frame the game is now building
+ * (g_flip_seq + 1) with the time the controller is read; the present thread closes it when that frame's real image is
+ * on screen (latency_probe.h). Read-only: it never waits. With /data/ps5-fg-antilag on and off it gives the A/B.
+ * (The opt-in run-ahead cap of the pad-latency branch is left out: Anti-Lag already holds the read, before it, on
+ * whatever thread reads - this game reads the controller on its simulation workers, not on the flip thread.) */
+#include "latency_probe.h"
+static lp_pad_stamp g_lp_ring[LP_RING];
+static uint64_t g_lp_mark = 0;           /* the frame last stamped (pad hook, atomic: lp_first_read) */
+static lp_pending g_lp_pend[LP_PENDING]; /* present thread only */
+static lp_stats g_lp_stats;              /* present thread writes; the counters line reads (like the other counters) */
+static volatile uint64_t g_lp_flip_tid = 0;                 /* the game's flip thread (flip_hook) */
+static uint64_t g_lp_first_same = 0, g_lp_first_other = 0;  /* first reads on the flip thread / on another */
+static uint64_t g_lp_hook_ns = 0, g_lp_hook_n = 0;          /* first read -> flip hook (the game's CPU part) */
+/* VideoOut's clock against ours (VibePorter, PR #170): st[4] (submitTsc) next to the tsc() we take right after our
+ * own submit. Within a fraction of a ms: the same clock, and st[2] (the flip's time) is usable. */
+static uint64_t g_clk_n = 0, g_clk_abs_ns = 0, g_clk_max_ns = 0, g_clk_st4 = 0, g_clk_ours = 0;
+static uint64_t lat_tid(void) { return (uint64_t)(uintptr_t)pthread_self(); }
+/* the pad hook, right before the game's read: the frame's first read is stamped */
+static void lat_pad_pre(void)
+{
+    if (!g_loop_ready || g_stopped)
+        return;
+    const uint64_t frame = g_flip_seq + 1;
+    if (!lp_first_read(&g_lp_mark, frame))
+        return;
+    lp_stamp(g_lp_ring, frame, tsc());
+    if (g_lp_flip_tid != 0 && lat_tid() == g_lp_flip_tid)
+        g_lp_first_same++;
+    else
+        g_lp_first_other++;
+}
+/* the flip hook, at its entry: the flip thread, and how long the game took from its first read to this flip */
+static void lat_flip_hook(uint64_t now)
+{
+    g_lp_flip_tid = lat_tid();
+    const uint64_t p = lp_pad_of(g_lp_ring, g_flip_seq + 1);
+    if (p && now > p && TSC_NS(p, now) < 1000000000ull)
+    {
+        g_lp_hook_ns += TSC_NS(p, now);
+        g_lp_hook_n++;
+    }
+}
+/* the present thread, before it submits new flips: close the frames whose real image VideoOut now shows */
+static void lat_check(int32_t handle)
+{
+    uint64_t st[16] = {0};
+    if (sceVideoOutGetFlipStatus(handle, st) != 0)
+        return;
+    const int64_t pending = (int32_t)(st[6] >> 32);
+    const uint64_t now = tsc();
+    const uint64_t ours = g_lp_last_submit;
+    if (ours && st[4] && g_tsc_hz)
+    {
+        const uint64_t d = st[4] > ours ? st[4] - ours : ours - st[4];
+        const uint64_t ns = d < g_tsc_hz ? TSC_NS(0, d) : 1000000000ull; /* capped at 1 s: another clock */
+        if (!g_clk_n)
+            g_clk_st4 = st[4], g_clk_ours = ours;
+        g_clk_n++;
+        g_clk_abs_ns += ns;
+        if (ns > g_clk_max_ns)
+            g_clk_max_ns = ns;
+    }
+    (void)lp_check(g_lp_pend, &g_lp_stats, (int64_t)g_vo_flips - pending - 1, st[2], now,
+                   g_tsc_hz ? g_tsc_hz / 1000ull : 0);
+}
+/* the present thread, right after frame seq's real flip was taken (flip number g_vo_flips - 1) */
+static void lat_real_flipped(uint64_t seq)
+{
+    lp_record(g_lp_pend, &g_lp_stats, seq, g_vo_flips - 1, tsc(), lp_pad_of(g_lp_ring, seq));
+}
+
 #include "menu.inc" /* the in-game menu: pad hook, the /data switches, blended into every shown frame while open */
 
 /* our buffer b, filled from src (2026-12-03: apart from the flip, so a generated image can be checked between them) */
@@ -1214,6 +1291,22 @@ static void label_counters_append(void)
          (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
          g_adapt_off ? "off" : g_adapt.on ? "FLOOR" : "watching", (unsigned)g_adapt_floor,
          (unsigned long long)g_adapt_changes);
+    {
+        const lp_stats &l = g_lp_stats;
+        flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+             "latency: pad_to_screen n %llu avg_ms %.1f p50_ms %u p95_ms %u max_ms %.1f | approx n %llu avg_ms %.1f "
+             "max_ms %.1f | dropped %llu no_pad %llu | first_read flip_thread %llu other %llu pad_to_hook_ms %.1f | "
+             "antilag %s | clock submit_tsc_vs_ours n %llu avg_us %.1f max_us %.1f first %llu/%llu\n",
+             (unsigned long long)l.n, l.n ? (double)l.sum_ns / (double)l.n / 1e6 : 0.0, lp_percentile_ms(&l, 50),
+             lp_percentile_ms(&l, 95), (double)l.max_ns / 1e6, (unsigned long long)l.approx,
+             l.approx ? (double)l.approx_sum_ns / (double)l.approx / 1e6 : 0.0, (double)l.approx_max_ns / 1e6,
+             (unsigned long long)l.dropped, (unsigned long long)l.no_pad, (unsigned long long)g_lp_first_same,
+             (unsigned long long)g_lp_first_other,
+             g_lp_hook_n ? (double)g_lp_hook_ns / (double)g_lp_hook_n / 1e6 : 0.0,
+             __atomic_load_n(&g_al_on, __ATOMIC_ACQUIRE) ? "ON" : "off", (unsigned long long)g_clk_n,
+             g_clk_n ? (double)g_clk_abs_ns / (double)g_clk_n / 1e3 : 0.0, (double)g_clk_max_ns / 1e3,
+             (unsigned long long)g_clk_st4, (unsigned long long)g_clk_ours);
+    }
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
          "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
@@ -1599,6 +1692,7 @@ static void present_now(const present_job &j)
     const int32_t h = (int32_t)j.f.handle;
     uint32_t shown = 0;
     const bool capture = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
+    lat_check(h); /* pad -> screen: the earlier frames' real images VideoOut now shows (before new flips go in) */
     for (uint32_t g = 0; g < j.gens; g++)
     {
         void *out = g_backend->OutputMapped(g, j.target);
@@ -1648,7 +1742,10 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
         if (show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc))
+        {
             first_flip_done();
+            lat_real_flipped(j.seq); /* pad -> screen: closed when VideoOut shows this flip */
+        }
         if (capture)
         {
             if (j.gens >= 1 && (int)j.gens + 2 <= g_cap_n && g_cap_have == 1 + (int)j.gens && j.seq == g_cap_seq0 + 1)
@@ -2276,6 +2373,7 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         const uint32_t al_lbl_entry = __atomic_load_n(&g_al_on, __ATOMIC_ACQUIRE) ? al_read_label() : 0u;
         const uint64_t al_due_prev = g_last_flip_tsc != 0 ? g_last_flip_tsc + g_period_ticks : 0ull;
         antilag_on_flip_entry(now, g_flip_seq, al_lbl_entry, al_due_prev);
+        lat_flip_hook(now); /* pad -> screen latency: the flip thread, and the game's first read -> here */
         if (g_loop_start_tsc == 0)
             g_loop_start_tsc = now;
         {
